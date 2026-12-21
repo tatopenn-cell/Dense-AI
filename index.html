@@ -13,7 +13,7 @@ input,textarea{background:#0d1117;color:#fff;border:1px solid #30363d;border-rad
 button,.btn{background:#238636;color:#fff;border:0;border-radius:8px;padding:8px 14px;font-weight:600;cursor:pointer;display:inline-block;text-align:center}
 .btn-sec{background:#21262d;border:1px solid #30363d;font-weight:500}
 @media(max-width:768px){body{flex-direction:column}aside{width:100%;max-height:38vh}}
-</style></head><body>
+</style><script src="https://cloudflare.com"></script></head><body>
 <aside>
   <h2>Dense-AI · Padua-Lerch L1</h2>
   <div class="card" id="stats">Motore: <b>Padua-Leja 4-Layer + Lerch</b><br>Architettura: <b>C++17 / Browser L1</b><br>Autore: <b>Salvatore Pennacchio</b></div>
@@ -21,7 +21,7 @@ button,.btn{background:#238636;color:#fff;border:0;border-radius:8px;padding:8px
   <div class="card" style="display:flex;flex-direction:column;gap:8px">
     <b>+ Aggiungi Testo / Documento (.txt, .md):</b>
     <input id="title" placeholder="Titolo documento">
-    <label class="btn btn-sec">Carica File di Testo<input type="file" id="fileInp" accept=".txt,.md,.csv" style="display:none"></label>
+    <label class="btn btn-sec">Carica PDF o File di Testo<input type="file" id="fileInp" accept=".pdf,.txt,.md,.csv" style="display:none"></label>
     <textarea id="txt" rows="3" placeholder="Incolla qui un testo o appunti..."></textarea>
     <button id="addBtn">Indicizza nella Memoria</button>
   </div>
@@ -66,8 +66,8 @@ function renderBooks(){document.getElementById('books').innerHTML=books.map(b=>`
 function addMsg(t,cls){const d=document.createElement('div');d.className='m '+cls;d.textContent=t;const c=document.getElementById('chat');c.appendChild(d);c.scrollTop=c.scrollHeight;}
 function replyTo(q){
   const ql=q.toLowerCase().trim();
-  const mathM=ql.match(/^[\d\s\+\-\*\/\(\)\.]+$/);
-  if(mathM && /[\+\-\*\/]/.test(ql)){try{return `Calcolo esatto (Scudo Numerico Dense-AI): ${ql} = ${Function('"use strict";return ('+ql+')')()}`;}catch(e){}}
+  const mathM=ql.match(/([0-9]+(?:\.[0-9]+)?(?:\s*[\+\-\*\/]\s*[0-9]+(?:\.[0-9]+)?)+)/);
+  if(mathM){try{const expr=mathM[1].trim(); return `Calcolo esatto (Scudo Numerico Dense-AI): ${expr} = ${Function('"use strict";return ('+expr+')')()}`;}catch(e){}}
   if(/^(ciao|salve|buongiorno|hello|hi)/.test(ql)) return "Ciao! Sono Dense-AI, il motore analitico progettato da Salvatore Pennacchio su trascendente di Lerch e punti di Padua. Chiedimi pure un argomento o carica un testo a sinistra!";
   if(ql.includes("come ti chiami")||ql.includes("chi sei")) return "Sono Dense-AI, un motore di intelligenza artificiale in C++17 progettato da Salvatore Pennacchio con interpolazione di Padua-Leja, trascendente di Lerch e compensazione TwoSum.";
   let qw=words(ql);
@@ -85,15 +85,35 @@ function replyTo(q){
   return `${best.text}
 [Fonte: ${best.src}]`;
 }
-document.getElementById('fileInp').onchange=async(e)=>{const f=e.target.files[0];if(!f)return;document.getElementById('title').value=f.name;document.getElementById('txt').value=await f.text();};
+document.getElementById('fileInp').onchange=async(e)=>{
+  const f=e.target.files[0];if(!f)return;document.getElementById('title').value=f.name;
+  if(f.name.toLowerCase().endsWith('.pdf') && window.pdfjsLib){
+    pdfjsLib.GlobalWorkerOptions.workerSrc='https://cloudflare.com';
+    const pdf=await pdfjsLib.getDocument({data:await f.arrayBuffer()}).promise;
+    let full=''; for(let p=1;p<=pdf.numPages;p++){const pg=await pdf.getPage(p); const tc=await pg.getTextContent(); full+=tc.items.map(i=>i.str).join(' ')+'\n';}
+    document.getElementById('txt').value=full;
+  } else { document.getElementById('txt').value=await f.text(); }
+};
 document.getElementById('addBtn').onclick=()=>{
   const title=document.getElementById('title').value.trim()||'Documento', txt=document.getElementById('txt').value.trim();
   if(!txt)return;
   const sents=txt.split(/(?<=[.!?])\s+/).filter(x=>x.length>25);
   sents.forEach(t=>units.push({src:title,text:t}));
-  books.push({title,count:sents.length}); renderBooks(); document.getElementById('txt').value='';
+  books.push({title,count:sents.length}); fetch('docs/knowledge_base.json').then(r=>r.json()).then(arr=>{
+  arr.forEach(x=>units.push(x));
+  books[0]={title:"Biblioteca Reale (Wikipedia IT + FineWeb + Lerch)", count:units.length};
+  const saved=JSON.parse(localStorage.getItem('dense_ai_docs')||'[]');
+  saved.forEach(d=>{d.sents.forEach(t=>units.push({src:d.title,text:t})); books.push({title:d.title,count:d.sents.length});});
+  renderBooks();
+}).catch(()=>renderBooks()); document.getElementById('txt').value='';
   addMsg(`Indicizzato "${title}" (${sents.length} frasi complete). Ora puoi farmi domande sul contenuto!`,'a');
 };
 document.getElementById('f').onsubmit=(e)=>{e.preventDefault();const q=document.getElementById('q').value.trim();if(!q)return;document.getElementById('q').value='';addMsg(q,'u');addMsg(replyTo(q),'a');};
-renderBooks();
+fetch('docs/knowledge_base.json').then(r=>r.json()).then(arr=>{
+  arr.forEach(x=>units.push(x));
+  books[0]={title:"Biblioteca Reale (Wikipedia IT + FineWeb + Lerch)", count:units.length};
+  const saved=JSON.parse(localStorage.getItem('dense_ai_docs')||'[]');
+  saved.forEach(d=>{d.sents.forEach(t=>units.push({src:d.title,text:t})); books.push({title:d.title,count:d.sents.length});});
+  renderBooks();
+}).catch(()=>renderBooks());
 </script></body></html>
