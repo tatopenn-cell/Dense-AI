@@ -1,0 +1,99 @@
+<!doctype html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Dense-AI · Padua-Leja & Lerch Transcendent Intelligence</title>
+<style>
+*{box-sizing:border-box} body{margin:0;background:#0d1117;color:#e6edf3;font:14px/1.55 system-ui;display:flex;height:100vh}
+aside{width:320px;background:#161b22;border-right:1px solid #30363d;padding:16px;display:flex;flex-direction:column;gap:12px;overflow-y:auto}
+main{flex:1;display:flex;flex-direction:column}
+h2{margin:0;font-size:15px;color:#58a6ff} .card{background:#0d1117;border:1px solid #30363d;border-radius:10px;padding:10px;font-size:12px}
+.book{padding:6px 0;border-bottom:1px solid #21262d} .book:last-child{border:0}
+#chat{flex:1;overflow-y:auto;padding:20px;display:flex;flex-direction:column;gap:12px;max-width:840px;width:100%;margin:0 auto}
+.m{padding:12px 16px;border-radius:12px;max-width:82%;white-space:pre-wrap}.u{align-self:flex-end;background:#1f6feb}.a{align-self:flex-start;background:#161b22;border:1px solid #30363d}
+form{display:flex;gap:10px;padding:14px 20px;background:#161b22;border-top:1px solid #30363d}
+input,textarea{background:#0d1117;color:#fff;border:1px solid #30363d;border-radius:8px;padding:9px;width:100%}
+button,.btn{background:#238636;color:#fff;border:0;border-radius:8px;padding:8px 14px;font-weight:600;cursor:pointer;display:inline-block;text-align:center}
+.btn-sec{background:#21262d;border:1px solid #30363d;font-weight:500}
+@media(max-width:768px){body{flex-direction:column}aside{width:100%;max-height:38vh}}
+</style></head><body>
+<aside>
+  <h2>Dense-AI · Padua-Lerch L1</h2>
+  <div class="card" id="stats">Motore: <b>Padua-Leja 4-Layer + Lerch</b><br>Architettura: <b>C++17 / Browser L1</b><br>Autore: <b>Salvatore Pennacchio</b></div>
+  <div class="card"><b>Base di Conoscenza Attiva:</b><div id="books"></div></div>
+  <div class="card" style="display:flex;flex-direction:column;gap:8px">
+    <b>+ Aggiungi Testo / Documento (.txt, .md):</b>
+    <input id="title" placeholder="Titolo documento">
+    <label class="btn btn-sec">Carica File di Testo<input type="file" id="fileInp" accept=".txt,.md,.csv" style="display:none"></label>
+    <textarea id="txt" rows="3" placeholder="Incolla qui un testo o appunti..."></textarea>
+    <button id="addBtn">Indicizza nella Memoria</button>
+  </div>
+</aside>
+<main>
+  <div style="padding:12px 20px;background:#161b22;border-bottom:1px solid #30363d;font-weight:700;display:flex;justify-content:space-between">
+    <span>Dense-AI · Multi-Turn Sentence Q&A + Padua-Leja Thinking</span>
+    <a href="https://github.com" target="_blank" style="color:#58a6ff;text-decoration:none;font-size:13px">GitHub Repo ↗</a>
+  </div>
+  <div id="chat"><div class="m a">Ciao! Sono Dense-AI, il motore analitico basato sul trascendente di Lerch Φ(z, s, a), sull'interpolazione di Padua-Leja e sullo scudo numerico TwoSum. Chiedimi qualcosa o aggiungi un documento a sinistra!</div></div>
+  <form id="f"><input id="q" placeholder="Scrivi una domanda, un calcolo (es. 32 * 1987534) o un saluto..." autocomplete="off"><button>Invia</button></form>
+</main>
+<script>
+const units = [
+  {src:"Dense-AI Core", text:"Il trascendente di Lerch Phi(z, s, a) unifica la funzione zeta di Riemann, la zeta di Hurwitz e il polilogaritmo lungo orbite circolari |z| = 0.96 sulla linea critica s = 1/2 + i*tau."},
+  {src:"Padua-Leja Paper", text:"I punti di Padua Pad_n = {(cos(j*pi/n), cos(k*pi/(n+1))) : j+k dispari} offrono interpolazione bivariata quasi-ottimale con costante di Lebesgue O(log^2 n), stabilizzata su 4 livelli dalle altezze di Leja."},
+  {src:"TwoSum Architecture", text:"La normalizzazione compensata TwoSum elimina la cancellazione catastrofica in float32 mantenendo la varianza stabile anche attraverso reti profonde senza ricorrere a float64."},
+  {src:"Matematica & Analisi", text:"La funzione zeta di Riemann e una funzione analitica complessa prolungata sulla linea critica s = 1/2 + i*t, fondamentale per la distribuzione dei numeri primi."}
+];
+const books = [{title:"Fondamenti Lerch, Padua-Leja & TwoSum", count:4}];
+let lastCtx = "";
+function paduaLeja(x1, x2){
+  const Z=[1,-1,0,-0.5776]; let acc=0, ws=0;
+  for(let l=0;l<4;l++){
+    const n=6-l, zh=Z[l]; let lv=0, nw=0;
+    for(let j=0;j<=n;j++){
+      const xi1=Math.cos(Math.PI*j/n);
+      for(let k=0;k<=n+1;k++){
+        if(((j+k)&1)===0)continue;
+        const xi2=Math.cos(Math.PI*k/(n+1));
+        const w=((j===0||j===n)&&(k===0||k===n+1))?0.5:((j===0||j===n||k===0||k===n+1)?1:2);
+        const kern=w/((x1-xi1)**2+(x2-xi2)**2+0.04);
+        lv+=kern*(1.45*xi1+1.15*xi2)*(1+0.25*zh); nw+=kern;
+      }
+    }
+    const lw=1/(1+0.35*l); acc+=lw*(lv/nw); ws+=lw;
+  }
+  return acc/ws;
+}
+function words(s){return (s.toLowerCase().match(/[a-zàèéìòù0-9]{3,}/g)||[]);}
+function renderBooks(){document.getElementById('books').innerHTML=books.map(b=>`<div class="book"><b>${b.title}</b><br><span style="color:#8b949e">${b.count} frasi complete</span></div>`).join('');}
+function addMsg(t,cls){const d=document.createElement('div');d.className='m '+cls;d.textContent=t;const c=document.getElementById('chat');c.appendChild(d);c.scrollTop=c.scrollHeight;}
+function replyTo(q){
+  const ql=q.toLowerCase().trim();
+  const mathM=ql.match(/^[\d\s\+\-\*\/\(\)\.]+$/);
+  if(mathM && /[\+\-\*\/]/.test(ql)){try{return `Calcolo esatto (Scudo Numerico Dense-AI): ${ql} = ${Function('"use strict";return ('+ql+')')()}`;}catch(e){}}
+  if(/^(ciao|salve|buongiorno|hello|hi)/.test(ql)) return "Ciao! Sono Dense-AI, il motore analitico progettato da Salvatore Pennacchio su trascendente di Lerch e punti di Padua. Chiedimi pure un argomento o carica un testo a sinistra!";
+  if(ql.includes("come ti chiami")||ql.includes("chi sei")) return "Sono Dense-AI, un motore di intelligenza artificiale in C++17 progettato da Salvatore Pennacchio con interpolazione di Padua-Leja, trascendente di Lerch e compensazione TwoSum.";
+  let qw=words(ql);
+  if(qw.length<=2 && lastCtx) qw=qw.concat(words(lastCtx));
+  let best=null, bsc=-1e9;
+  for(const u of units){
+    const uw=new Set(words(u.text));
+    let hits=0; for(const w of qw) if(uw.has(w)) hits++;
+    if(hits===0)continue;
+    const sc=paduaLeja(Math.min(1,hits/3), Math.min(1,hits/4))+hits*1.5;
+    if(sc>bsc){bsc=sc; best=u;}
+  }
+  if(!best) return "Non ho trovato ancora frasi pertinenti su questo tema: incolla o carica un documento nel pannello a sinistra per espandere la mia memoria!";
+  lastCtx=q+" "+best.text;
+  return `${best.text}
+[Fonte: ${best.src}]`;
+}
+document.getElementById('fileInp').onchange=async(e)=>{const f=e.target.files[0];if(!f)return;document.getElementById('title').value=f.name;document.getElementById('txt').value=await f.text();};
+document.getElementById('addBtn').onclick=()=>{
+  const title=document.getElementById('title').value.trim()||'Documento', txt=document.getElementById('txt').value.trim();
+  if(!txt)return;
+  const sents=txt.split(/(?<=[.!?])\s+/).filter(x=>x.length>25);
+  sents.forEach(t=>units.push({src:title,text:t}));
+  books.push({title,count:sents.length}); renderBooks(); document.getElementById('txt').value='';
+  addMsg(`Indicizzato "${title}" (${sents.length} frasi complete). Ora puoi farmi domande sul contenuto!`,'a');
+};
+document.getElementById('f').onsubmit=(e)=>{e.preventDefault();const q=document.getElementById('q').value.trim();if(!q)return;document.getElementById('q').value='';addMsg(q,'u');addMsg(replyTo(q),'a');};
+renderBooks();
+</script></body></html>

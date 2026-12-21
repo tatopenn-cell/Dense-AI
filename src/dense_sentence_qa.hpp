@@ -137,6 +137,7 @@ public:
         return float(acc / w_sum);
     }
 
+    mutable std::string last_topic_context_;
     std::string answer(const std::string& query) const {
         std::string ql = query;
         for (char& c : ql) c = std::tolower(static_cast<unsigned char>(c));
@@ -154,6 +155,7 @@ public:
         }
 
         auto q_words = tokenize_words(ql);
+        if (q_words.size() <= 2 && !last_topic_context_.empty()) { for (const auto& pw : tokenize_words(last_topic_context_)) q_words.push_back(pw); }
         if (q_words.empty() || units_.empty()) {
             return "Formulami una domanda specifica su un argomento della biblioteca o su un PDF caricato, e ti rispondero con una sintesi completa.";
         }
@@ -215,6 +217,7 @@ public:
             reply += u.text;
             ++picked;
         }
+        last_topic_context_ = query + " " + units_[ranked[0].second].text;
         reply += "\n[Fonte: " + units_[ranked[0].second].source + "]";
         return reply;
     }
