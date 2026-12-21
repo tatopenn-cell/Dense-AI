@@ -26,7 +26,7 @@ public:
         std::array<cd, K_MODES> mb_modes{};
         double w_freq = 1.0, theta = 0.0;
         cd gate{1.0, 0.0};
-        std::array<std::array<double, 8>, VOCAB> W{};
+        std::array<std::array<double, 12>, VOCAB> W{};
     };
 
     LerchMoE() {
@@ -92,18 +92,21 @@ public:
         std::array<double, VOCAB> logits{}, probs{};
         int top[2] = {b0, b1};
         double wg[2] = {0.65, 0.35};
-        std::array<std::array<double, 8>, 2> feats{};
+        std::array<std::array<double, 12>, 2> feats{};
 
         for (int k = 0; k < 2; ++k) {
             Expert& ex = experts_[top[k]];
             cd pa = eval_mb(ex.mb_modes, ex.w_freq * std::atan2(z_fast_.imag(), z_fast_.real()) + ex.theta);
             cd pb = eval_mb(ex.mb_modes, ex.w_freq * std::atan2(z_slow_.imag(), z_slow_.real()) - ex.theta);
+            double a_p1 = prev1_ * (2.0 * M_PI / VOCAB), a_p2 = prev2_ * (2.0 * M_PI / VOCAB);
             feats[k] = {pa.real(), pa.imag(), pb.real(), pb.imag(),
                         pa.real()*pb.real() + pa.imag()*pb.imag(),
-                        pa.real()*pb.imag() - pa.imag()*pb.real(), sym_vec.real(), 1.0};
+                        pa.real()*pb.imag() - pa.imag()*pb.real(),
+                        std::cos(a_p1), std::sin(a_p1), std::cos(a_p2), std::sin(a_p2),
+                        sym_vec.real(), 1.0};
             for (int v = 0; v < VOCAB; ++v) {
                 double dot = 0.0;
-                for (int i = 0; i < 8; ++i) dot += ex.W[v][i] * feats[k][i];
+                for (int i = 0; i < 12; ++i) dot += ex.W[v][i] * feats[k][i];
                 logits[v] += wg[k] * dot;
             }
         }
@@ -117,26 +120,28 @@ public:
             for (int k = 0; k < 2; ++k) {
                 Expert& ex = experts_[top[k]];
                 double fnorm = 1.0;
-                for (int i = 0; i < 8; ++i) fnorm += feats[k][i] * feats[k][i];
+                for (int i = 0; i < 12; ++i) fnorm += feats[k][i] * feats[k][i];
                 double step = (lr * wg[k]) / fnorm;
                 for (int v = 0; v < VOCAB; ++v) {
                     double grad = probs[v] - (v == tok_target ? 1.0 : 0.0);
-                    for (int i = 0; i < 8; ++i)
+                    for (int i = 0; i < 12; ++i)
                         ex.W[v][i] = 0.99995 * ex.W[v][i] - step * grad * feats[k][i];
                 }
                 ex.gate += (0.02 * step) * z_fast_;
                 ex.gate /= std::max(1.0, std::abs(ex.gate));
             }
         }
+        prev2_ = prev1_; prev1_ = tok_in;
         return probs;
     }
 
-    void reset_state() { z_fast_ = cd(0,0); z_slow_ = cd(0,0); }
+    void reset_state() { z_fast_ = cd(0,0); z_slow_ = cd(0,0); prev1_ = 0; prev2_ = 0; }
     std::size_t bytes() const { return sizeof(*this); }
 
 private:
     std::array<Expert, N_EXPERTS> experts_{};
     cd z_fast_{0.0, 0.0}, z_slow_{0.0, 0.0};
+    int prev1_ = 0, prev2_ = 0;
 };
 
 } // namespace dense_ai
