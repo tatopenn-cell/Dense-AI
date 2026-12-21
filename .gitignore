@@ -1,0 +1,6 @@
+build/
+*.o
+*.out
+/tmp/
+weights/dense_lerch_4L.bin
+weights/dense_lerch_tf.bin
