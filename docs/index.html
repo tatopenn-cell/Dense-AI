@@ -35,7 +35,7 @@
     <label class="btn">+ Feed Book / Stream (.txt)<input type="file" id="feedFile" accept=".txt,.md,.csv,.json,.log"></label>
     <button id="saveBin">Save Weights (.bin)</button>
     <label class="btn">Load Piece (.bin)<input type="file" id="loadBin" accept=".bin"></label>
-    <label style="font-size:12px;color:#8b949e;display:flex;align-items:center;gap:4px"><input type="checkbox" id="voiceOn"> Voice</label>
+    <label style="font-size:12px;color:#8b949e;display:flex;align-items:center;gap:4px"><input type="checkbox" id="voiceOn" checked> KITT Voice</label>
   </div>
 </header>
 <div id="stats">
@@ -49,7 +49,8 @@
 </div>
 <footer>
   <form class="composer" id="form">
-    <input type="text" id="prompt" placeholder="Type a prompt or phrase to train & generate..." autocomplete="off">
+    <button type="button" id="micBtn" title="Speak to Dense-AI">Mic</button>
+    <input type="text" id="prompt" placeholder="Speak or type to train online & generate..." autocomplete="off">
     <button type="submit" class="btn-primary">Send</button>
   </form>
 </footer>
@@ -108,10 +109,40 @@ document.getElementById('form').onsubmit = (e) => {
   Module._free(pptr);
   setTimeout(() => scan.classList.remove('active'), 400);
   addMsg(reply, 'ai', 'Top-5 T=0.65 · Zero-cloud WASM');
-  if (document.getElementById('voiceOn').checked && 'speechSynthesis' in window) {
-    const u = new SpeechSynthesisUtterance(reply); u.pitch = 0.85; u.rate = 0.96; speechSynthesis.speak(u);
-  }
+  kittSpeak(reply);
 };
+
+function kittSpeak(text) {
+  if (!document.getElementById('voiceOn').checked) return;
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const osc = ctx.createOscillator(), g = ctx.createGain();
+    osc.type = 'sawtooth'; osc.frequency.setValueAtTime(110, ctx.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(165, ctx.currentTime + 0.14);
+    g.gain.setValueAtTime(0.04, ctx.currentTime); g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.18);
+    osc.connect(g); g.connect(ctx.destination); osc.start(); osc.stop(ctx.currentTime + 0.18);
+  } catch(e) {}
+  if ('speechSynthesis' in window) {
+    window.speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.pitch = 0.82; u.rate = 0.98;
+    u.onstart = () => scan.classList.add('active');
+    u.onend = () => scan.classList.remove('active');
+    window.speechSynthesis.speak(u);
+  }
+}
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+if (SR) {
+  const rec = new SR(); rec.continuous = false; rec.interimResults = false;
+  document.getElementById('micBtn').onclick = () => { scan.classList.add('active'); rec.start(); };
+  rec.onresult = (ev) => {
+    scan.classList.remove('active');
+    document.getElementById('prompt').value = ev.results[0][0].transcript;
+    document.getElementById('form').requestSubmit();
+  };
+  rec.onerror = () => scan.classList.remove('active');
+}
+
 </script>
 </body>
 </html>
