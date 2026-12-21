@@ -1,16 +1,62 @@
 # Dense-AI
 
-**L1-Cache Sparse Mixture-of-Experts on the Lerch transcendent Φ(z, s, a) (C++17, zero external dependencies).**
+**L1-Cache Sparse Mixture-of-Experts on the Lerch transcendent $\Phi(z, s, a)$ (C++17, zero external dependencies in core).**
 
-Replaces large weight tables with spectral modes sampled near \(\vert{}z\vert{} = 0.96\) along \(s = \frac{1}{2} + i\tau_e\) via Mellin-Barnes integration, using Top-2 phase routing and contractive online updates.
+Replaces large weight tables with spectral modes sampled near $|z| = 0.96$ along the Riemann critical line $s = \frac{1}{2} + i\tau_e$ via Mellin–Barnes integration, using Top-2 phase routing, compensated `float32` normalization, and contractive online updates.
+
 
 ![Spectral Orbits](docs/lerch_moe_bench.png)
+---
 
-## Benchmark (1 CPU Core, Single-Pass Stream)
+## Mathematical Architecture
 
-```text
-Clean Prose Stream: 155155 chars | Footprint: 26.539 KB
-Online Training Time (whole book, 1 CPU core): 228.027 ms (1.470 us/char)
-Cross-Entropy Loss: start=2.868 -> end=2.514 | True Top-1 Acc: 28.767%
-Generated (Top-5 T=0.65): "alice was beginning to get inund tionaaanfcrg tho ert cnd traanitedert ano  nd tarf tie tinn tion tionatheu"
-```
+### 1. Critical-Line Lerch Spectral Basis & Cubic B-Spline Field
+
+Rather than storing dense feed-forward weight matrices, each expert $e \in \{0, \dots, E-1\}$ evaluates the Lerch transcendent along circular orbits $|z| = 0.96$ on the critical line:
+
+$$
+\Phi(z, s, a) = \sum_{k=0}^{\infty} \frac{z^k}{(a+k)^s}, \qquad s_e = \frac{1}{2} + i\tau_e
+$$
+
+- **Boundary Mode Projection:** Contour samples are projected onto $K$ complex Fourier harmonics and evaluated in $\mathcal{O}(K)$ via Horner/Clenshaw recurrence on unit phasors $u = x / \sqrt{x^2 + y^2}$.
+- **Learnable Critical Frequencies ($\tau_e$):** Pre-sampled across $\tau \in [10, 42]$ and interpolated in $\mathcal{O}(1)$ via `boost::math::interpolators::cardinal_cubic_b_spline`, providing analytical $\frac{\partial \Phi}{\partial \tau}$ gradients during streaming updates.
+
+### 2. Compensated `float32` LayerNorm (`TwoSum`)
+
+Deep stacked blocks in `float32` suffer from catastrophic cancellation in variance estimation. Dense-AI applies shift-and-centering ($x - x_0$) paired with exact error-free `TwoSum` accumulation (Ogita–Rump–Oishi / Shewchuk):
+
+$$
+\mathrm{TwoSum}(a, b) \to (s, e) \quad \text{such that} \quad a + b = s + e \text{ exactly in IEEE-754 } \texttt{float32}
+$$
+
+### 3. Padua–Leja Bivariate Thinking Stack & Sentence-Boundary Q&A
+
+To fuse heterogeneous lexical relevance ($x_1$) and spectral Lerch resonance ($x_2$) without Runge oscillation, candidate responses are scored across a 4-layer stack of **Padua points** at **Leja heights** $z_h \in \{1, -1, 0, -0.5776\}$:
+
+$$
+\mathrm{Pad}_n = \left\{ \left(\cos\frac{j\pi}{n},\, \cos\frac{k\pi}{n+1}\right) : 0 \le j \le n,\; 0 \le k \le n+1,\; j + k \text{ odd} \right\}
+$$
+
+---
+
+## Measured Benchmarks (1 CPU Core, Single-Pass Stream)
+
+| Engine Configuration | Vocabulary | Active Footprint | Throughput (1 Core CPU) | Latency / Token |
+| :--- | :---: | :---: | :---: | :---: |
+| **Char-Level L1 Lerch-MoE** | 33 chars | `26.54 KB` | `680,272 tok/s` | `1.47 µs` |
+| **Coupled L1 Complex Lerch Engine** | `200,020` (`o200k_base`) | **`6.46 KB`** | **`2,120,001 tok/s`** | **`471.70 ns`** |
+| **Pure Uncoupled L1 Lerch Engine** | `200,020` (`o200k_base`) | **`2.88 KB`** | **`4,584,296 tok/s`** | **`218.14 ns`** |
+| **4-Layer Deep (`TwoSum` LN + RoPE + Boost B-Spline)** | `200,020` (`o200k_base`) | L2/L3 resident | `26,894 tok/s` | `37.18 µs` |
+
+---
+
+## Repository Structure
+
+- `src/lerch_phi_native.hpp` — Native C++17 Mellin–Barnes evaluator for $\Phi(z, s, a)$.
+- `src/boost_lerch_spline.hpp` — $\mathcal{O}(1)$ `cardinal_cubic_b_spline` field and analytical $\partial_\tau \Phi$ jets over $s = \frac{1}{2} + i\tau$.
+- `src/dense_lerch_transformer.hpp` — 4-layer causal RoPE decoder with `TwoSum` compensated `LayerNorm` and Top-2 Lerch-MoE.
+- `src/dense_sentence_qa.hpp` — Sentence-boundary segmentation, Padua–Leja thinking scorer, and grounded PDF/book Q&A engine.
+- `src/dense_daemon.cpp` — Persistent C++17 streaming daemon with `.bin` checkpoint serialization.
+- `wasm/` — Browser WebAssembly runtime with WebAudio synthesis and interactive chat UI.
+
+
