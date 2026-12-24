@@ -228,7 +228,7 @@ inline mb_result_t<C> lerch_mellin_barnes(C z, C s, C a)
 {
    using cd = C;
    using T = typename C::value_type;
-   if (!(a.real() > T(0.0)))
+   if (!(a.real() > T(0.0)) || (abs(a) > T(100.0) && (abs(z) > T(1.5) || a.imag() != T(0.0))))
    {
       return {cd(0, 0), T(0.0), T(0.0), false};
    }
@@ -328,7 +328,7 @@ inline mb_result_t<C> lerch_mellin_barnes(C z, C s, C a)
             }
          }
       }
-      return std::pair<cd, double>(total, abs_sum);
+      return std::pair<cd, T>(total, abs_sum);
    };
 
    const auto [integral, integral_abs] = integrate(n_panels);

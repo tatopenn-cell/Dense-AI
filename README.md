@@ -53,6 +53,7 @@ $$
 ## Repository Structure
 
 - `src/lerch_phi_native.hpp` — Native C++17 Mellin–Barnes evaluator for $\Phi(z, s, a)$.
+- `src/lerch_table_fast.hpp` — Standard-library-only sampler of $\Phi$ on a whole circle $|z| = r$ with one FFT (`direct_circle`), and $\zeta(\tfrac{1}{2} + it)$ by Euler–Maclaurin (`zeta_half_line`).
 - `src/boost_lerch_spline.hpp` — $\mathcal{O}(1)$ `cardinal_cubic_b_spline` field and analytical $\partial_\tau \Phi$ jets over $s = \frac{1}{2} + i\tau$.
 - `src/dense_lerch_transformer.hpp` — 4-layer causal RoPE decoder with `TwoSum` compensated `LayerNorm` and Top-2 Lerch-MoE.
 - `src/dense_sentence_qa.hpp` — Sentence-boundary segmentation, Padua–Leja thinking scorer, and grounded PDF/book Q&A engine.

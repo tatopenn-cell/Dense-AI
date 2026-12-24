@@ -420,7 +420,7 @@ struct lerch_impl
    static lp_result lp_uniform_ml(cd z, cd s, cd a)
    {
       constexpr int k_max = 40;
-      if (!(a.real() > T(0.0)) || abs(a) < T(250.0) || abs(s) > T(0.25) * abs(a))
+      if (!(a.real() > T(0.0)) || abs(a) < T(250.0) || abs(s) > T(0.25) * abs(a) || abs(z) > T(1.0))
       {
          return lp_fail();
       }
@@ -525,7 +525,7 @@ struct lerch_impl
    // ---------------------------------------------------------------------------
    static lp_result lp_inversion_general(cd z, cd s, cd a, T tol)
    {
-      if (!(a.real() > T(0.0)) || !isfinite(a.imag()) || abs(z) <= T(1.0) || (z.imag() == T(0.0) && z.real() >= T(1.0)))
+      if (!(a.real() > T(0.0)) || !isfinite(a.imag()) || abs(a) > T(50.0) || abs(z) <= T(1.0) || (z.imag() == T(0.0) && z.real() >= T(1.0)))
       {
          return lp_fail();
       }
