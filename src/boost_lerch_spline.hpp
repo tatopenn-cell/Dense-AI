@@ -4,6 +4,8 @@
 #define DENSE_AI_BOOST_LERCH_SPLINE_HPP
 
 #include "lerch_phi_native.hpp"
+#include "dense_ai_portable.hpp"
+#include "lerch_table_fast.hpp"
 #include <boost/math/interpolators/cardinal_cubic_b_spline.hpp>
 #include <boost/math/tools/polynomial.hpp>
 #include <array>
@@ -33,9 +35,11 @@ public:
             double tau = TAU_MIN + it * TAU_STEP;
             cd s_crit(0.5, tau), a_shift(1.15, 0.04 * std::sin(0.1 * tau));
             std::array<cd, N_GRID> ring{};
+            std::array<cd, N_GRID> circle{};
+            const bool one_fft = lerch_table::direct_circle(0.96, 0.0, s_crit, a_shift, N_GRID, circle.data());
             for (int m = 0; m < N_GRID; ++m) {
                 double phi = (2.0 * M_PI * m) / N_GRID;
-                cd raw = lerch_native::lp_phi(std::polar(0.96, phi), s_crit, a_shift, 1e-10).value;
+                cd raw = one_fft ? circle[m] : lerch_native::lp_phi(std::polar(0.96, phi), s_crit, a_shift, 1e-10).value;
                 ring[m] = raw / std::sqrt(1.0 + std::norm(raw));
             }
             for (int k = 0; k < K_MODES; ++k) {

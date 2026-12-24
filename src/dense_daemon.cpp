@@ -1,4 +1,4 @@
-#include "/content/Dense-AI/src/boost_lerch_spline.hpp"
+#include "boost_lerch_spline.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -52,9 +52,9 @@ inline float padua_leja_thinking_eval(float x1, float x2) {
     return float(acc / w_sum);
 }
 
-int main() {
+int main(int argc, char** argv) {
     dense_ai::CriticalLerchField field;
-    const std::string ckpt = "/content/Dense-AI/weights/coupled_l1.bin";
+    const std::string ckpt = argc > 1 ? argv[1] : "weights/coupled_l1.bin";
     uint64_t total_trained = 0;
     std::vector<int32_t> tok2c(200020, -1);
     std::vector<uint32_t> c2tok(TOP_V, 0);

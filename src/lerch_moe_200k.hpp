@@ -2,6 +2,7 @@
 #define DENSE_AI_LERCH_MOE_200K_HPP
 
 #include "lerch_phi_native.hpp"
+#include "dense_ai_portable.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>

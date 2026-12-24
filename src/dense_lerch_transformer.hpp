@@ -1,9 +1,12 @@
 // Copyright Salvatore Pennacchio 2026.
-// Deep 4-Layer RoPE + Causal KV-Cache + Sparse Lerch-MoE + TwoSum Stable LayerNorm (float32)
+// Deep 4-Layer RoPE + Causal KV-Cache + Sparse Lerch-MoE + TwoSum Stable LayerNorm (float32); RMSNorm, the rotary angles and the fixed-shape cache are the
+// primitives of rotary_decoder_primitives.hpp (the rotary decoder of Dense-Armor)
 #ifndef DENSE_AI_LERCH_TRANSFORMER_HPP
 #define DENSE_AI_LERCH_TRANSFORMER_HPP
 
 #include "boost_lerch_spline.hpp"
+#include "rotary_decoder_primitives.hpp"
+#include "dense_ai_portable.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -13,7 +16,9 @@
 #include <random>
 #include <utility>
 #include <vector>
+#ifdef _OPENMP
 #include <omp.h>
+#endif
 
 namespace dense_ai {
 using cd = std::complex<double>;
@@ -48,7 +53,7 @@ public:
     struct Block {
         std::array<Vec, D_MODEL> Wq{}, Wk{}, Wv{}, Wo{};
         std::array<Expert, N_EXPERTS> experts{};
-        std::array<Vec, CTX_LEN> k_cache{}, v_cache{};
+        rotary::StaticKVCache<CTX_LEN, D_MODEL> cache{};
         // Saved forward activations for exact backprop through all 4 layers
         Vec last_x{}, last_xn1{}, last_ctx{}, last_x_mid{}, last_xn2{};
         int b0 = 0, b1 = 1;
@@ -81,14 +86,19 @@ public:
         return out;
     }
 
-    static Vec apply_rotary(const Vec& x, int pos) {
+    // RMSNorm of Dense-Armor (Zhang and Sennrich 2019, Eq.(4), eps inside the root), without gain; used instead of the stable LayerNorm when use_rms_norm is set
+    static Vec rms_norm(const Vec& x) {
         Vec y;
-        for (int i = 0; i < D_MODEL / 2; ++i) {
-            float theta = float(pos) * std::pow(10000.0f, -2.0f * i / D_MODEL);
-            float c = std::cos(theta), s = std::sin(theta);
-            y[2*i]     = x[2*i] * c - x[2*i + 1] * s;
-            y[2*i + 1] = x[2*i] * s + x[2*i + 1] * c;
-        }
+        rotary::rms_norm<D_MODEL>(x.data(), nullptr, 1e-5f, y.data());
+        return y;
+    }
+    Vec norm(const Vec& x) const { return use_rms_norm ? rms_norm(x) : stable_layer_norm(x); }
+
+    static Vec apply_rotary(const Vec& x, int pos) {
+        Vec y = x;
+        float c[D_MODEL / 2], s[D_MODEL / 2];
+        rotary::rotary_cs(pos, D_MODEL, c, s);
+        rotary::apply_rotary_heads(y.data(), 1, D_MODEL, c, s);
         return y;
     }
 
@@ -118,9 +128,11 @@ public:
             double ang = e * (2.0 * M_PI / N_EXPERTS);
             cd s_crit(0.5, 14.0 + e * 2.3), a_shift(1.05 + 0.08 * e, 0.05 * std::sin(ang));
             std::array<cd, N_GRID> ring{};
+            std::array<cd, N_GRID> circle{};
+            const bool one_fft = lerch_table::direct_circle(0.96, 0.0, s_crit, a_shift, N_GRID, circle.data());
             for (int m = 0; m < N_GRID; ++m) {
                 double phi = (2.0 * M_PI * m) / N_GRID;
-                cd raw = lerch_native::lp_phi(std::polar(0.96, phi), s_crit, a_shift, 1e-10).value;
+                cd raw = one_fft ? circle[m] : lerch_native::lp_phi(std::polar(0.96, phi), s_crit, a_shift, 1e-10).value;
                 ring[m] = raw / std::sqrt(1.0 + std::norm(raw));
             }
             for (int k = 0; k < K_MODES; ++k) {
@@ -154,32 +166,17 @@ public:
         for (int l = 0; l < N_LAYERS; ++l) {
             auto& b = layers_[l];
             b.last_x = x;
-            b.last_xn1 = stable_layer_norm(x);
-            Vec q = apply_rotary(matvec(b.Wq, b.last_xn1), pos_);
-            Vec k = apply_rotary(matvec(b.Wk, b.last_xn1), pos_);
-            Vec v = matvec(b.Wv, b.last_xn1);
-            b.k_cache[slot] = k; b.v_cache[slot] = v;
+            b.last_xn1 = norm(x);
+            Vec q = matvec(b.Wq, b.last_xn1), k = matvec(b.Wk, b.last_xn1), v = matvec(b.Wv, b.last_xn1);
 
-            std::array<float, CTX_LEN> att{};
-            float max_a = -1e9f, sum_a = 0.0f;
-            for (int t = 0; t < valid; ++t) {
-                float d = 0.0f;
-                for (int i = 0; i < D_MODEL; ++i) d += q[i] * b.k_cache[t][i];
-                att[t] = d / std::sqrt(float(D_MODEL));
-                max_a = std::max(max_a, att[t]);
-            }
-            for (int t = 0; t < valid; ++t) { att[t] = std::exp(att[t] - max_a); sum_a += att[t]; }
             Vec ctx{};
-            for (int t = 0; t < valid; ++t) {
-                float w = att[t] / sum_a;
-                for (int i = 0; i < D_MODEL; ++i) ctx[i] += w * b.v_cache[t][i];
-            }
+            rotary::step_static<CTX_LEN, D_MODEL, 1>(q.data(), k.data(), v.data(), b.cache, pos_, ctx.data(), slot, valid);
             b.last_ctx = ctx;
             Vec ao = matvec(b.Wo, ctx);
             for (int i = 0; i < D_MODEL; ++i) x[i] += ao[i];
             b.last_x_mid = x;
 
-            b.last_xn2 = stable_layer_norm(x);
+            b.last_xn2 = norm(x);
             int b0 = 0, b1 = 1; float s0 = -1e9f, s1 = -1e9f;
             for (int e = 0; e < N_EXPERTS; ++e) {
                 float sc = 0.0f;
@@ -206,7 +203,7 @@ public:
         }
         ++pos_;
         if ((pos_ & 127) == 0) for (auto& b : layers_) for (auto& ex : b.experts) ex.cached_jet = field_.sample_jet_f(ex.tau);
-        return stable_layer_norm(x);
+        return norm(x);
     }
 
     // Full 4-layer backprop through Attention (Wo, Wv) + Top-2 Lerch-MoE + Token Embedding
@@ -273,7 +270,7 @@ public:
 
     void reset_kv() {
         pos_ = 0;
-        for (auto& b : layers_) { b.k_cache.fill({}); b.v_cache.fill({}); }
+        for (auto& b : layers_) b.cache.clear();
     }
 
     bool load_weights(const std::string& path) {
@@ -315,6 +312,7 @@ public:
     CriticalLerchField field_{};
     std::array<Block, N_LAYERS> layers_{};
     int pos_ = 0;
+    bool use_rms_norm = false;
     std::mt19937 rng_;
 };
 }
