@@ -3,7 +3,7 @@
 //   - the embedding and the head (the two tables of 200020 rows, 51 MB each) are shared by all the replicas and updated without locks: the rows that
 //     two streams touch at the same moment are few, and a lost update of one row is not a failure of the training;
 //   - the other weights (projections, experts, SwiGLU) are private to each replica and are averaged over the replicas every `sync_every` steps;
-//   - the learning rate follows the linear scaling rule of Goyal et al. 2017 (Section 2.1, page 2: when the minibatch is multiplied by k, multiply the
+//   - the learning rate of the averaged weights follows sqrt(k) by default, or the linear scaling rule of Goyal et al. 2017 (Section 2.1, page 2: when the minibatch is multiplied by k, multiply the
 //     learning rate by k) with its linear warmup (Section 2.2, page 3), as dense_armor/core/deep/neural/training/data_parallel.py. The averaged weights get
 //     the scaled rate; the rows of the shared tables, which every replica updates on its own and which are summed, keep the rate of one replica
 //     (train_step(..., shared_scale = 1 / scale)).
@@ -31,19 +31,21 @@ inline double linear_scaling(double lr, int batch, int base_batch)
    return lr * double(batch) / double(base_batch);
 }
 
-// How the learning rate of the averaged weights grows with the number of replicas k: none (lr), sqrt (lr sqrt(k)) or linear (lr k, Goyal et al.).
+// How the learning rate of the averaged weights grows with the number of replicas k: none (lr), sqrt (lr sqrt(k), the default) or linear (lr k, Goyal et al.:
+// it diverged with 4 and 8 replicas at a base rate of 0.05, and worked at 0.02).
 enum class LrRule { none, sqrt_k, linear };
 
-class HogwildTrainer {
+template <class Model>
+class HogwildTrainerT {
 public:
    struct Result { double mean_loss = 0.0; double seconds = 0.0; double tokens_per_second = 0.0; long long tokens = 0; bool diverged = false; };
 
    // primary: the model that keeps the tables and the final weights; k: the number of replicas (the primary is one of them)
-   HogwildTrainer(DenseLerchTransformer& primary, int k)
+   HogwildTrainerT(Model& primary, int k)
    {
       if (k < 1) throw std::invalid_argument("at least one replica");
       replicas_.push_back(&primary);
-      for (int r = 1; r < k; ++r) { owned_.push_back(std::make_unique<DenseLerchTransformer>(primary, 1000u + unsigned(r))); replicas_.push_back(owned_.back().get()); }
+      for (int r = 1; r < k; ++r) { owned_.push_back(std::make_unique<Model>(primary, 1000u + unsigned(r))); replicas_.push_back(owned_.back().get()); }
       cursor_.assign(std::size_t(k), 0);
    }
 
@@ -52,7 +54,7 @@ public:
    // streams[r] is the stream of replica r (each of at least two tokens); every replica makes `steps` steps (one token each), in phases of sync_every steps,
    // after which the private weights are averaged. warmup_steps: the steps over which the rate grows from lr to k lr (0: no warmup).
    Result train(const std::vector<std::vector<uint32_t>>& streams, int steps, float lr, const std::vector<uint32_t>& neg_table, int sync_every = 256,
-                int warmup_steps = 0, LrRule rule = LrRule::linear)
+                int warmup_steps = 0, LrRule rule = LrRule::sqrt_k)
    {
       const int k = replicas();
       if (int(streams.size()) != k) throw std::invalid_argument("one stream per replica");
@@ -87,8 +89,8 @@ public:
    }
 
 private:
-   std::vector<DenseLerchTransformer*> replicas_;
-   std::vector<std::unique_ptr<DenseLerchTransformer>> owned_;
+   std::vector<Model*> replicas_;
+   std::vector<std::unique_ptr<Model>> owned_;
    std::vector<std::size_t> cursor_;
    std::atomic<bool> failed_{false};
 
@@ -134,6 +136,8 @@ private:
       for (auto* m : replicas_) m->refresh_jets();
    }
 };
+
+using HogwildTrainer = HogwildTrainerT<DenseLerchTransformer>;
 
 } // namespace dense_ai
 #endif

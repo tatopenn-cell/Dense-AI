@@ -1,5 +1,6 @@
 // Copyright Salvatore Pennacchio 2026.
-// Deep 4-Layer RoPE + Causal KV-Cache + Sparse Lerch-MoE + TwoSum Stable LayerNorm (float32); RMSNorm, the rotary angles and the fixed-shape cache are the
+// Deep RoPE + Causal KV-Cache + Sparse Lerch-MoE + TwoSum Stable LayerNorm (float32), of any width and depth (DenseLerchTransformerT<D, layers, vocabulary>;
+// DenseLerchTransformer is the one of 64 coordinates, 4 layers and 200020 tokens); RMSNorm, the rotary angles and the fixed-shape cache are the
 // primitives of rotary_decoder_primitives.hpp (the rotary decoder of Dense-Armor). Three options, off by default (the stored weights are trained without them):
 // use_rms_norm (RMSNorm instead of the stable LayerNorm), use_swiglu (a SwiGLU feed-forward after the MoE of every layer, swiglu.hpp) and matryoshka
 // (the nested loss of Kusupati et al. 2022 on the head, with the prefix sizes MRL_DIMS of the shared head rows: the first 16 and 32 coordinates are a code too)
@@ -37,17 +38,21 @@ inline std::pair<float, float> two_sum(float a, float b) {
     return {x, y};
 }
 
-class DenseLerchTransformer {
+// D_: the width (a multiple of 64: the attention has D_ / 64 heads of 64 coordinates), NL_: the layers, V_: the tokens
+template <int D_ = 64, int NL_ = 4, int V_ = 200020>
+class DenseLerchTransformerT {
+    static_assert(D_ >= 64 && D_ % 64 == 0, "the width must be a multiple of 64");
 public:
-    static constexpr int VOCAB     = 200020;
-    static constexpr int D_MODEL   = 64;     // 64-dim RoPE representation
-    static constexpr int N_LAYERS  = 4;      // 4 deep stacked blocks stabilized by TwoSum LayerNorm
+    static constexpr int VOCAB     = V_;
+    static constexpr int D_MODEL   = D_;     // the representation
+    static constexpr int N_LAYERS  = NL_;    // stacked blocks stabilized by TwoSum LayerNorm
+    static constexpr int N_HEADS   = D_ / 64;
     static constexpr int CTX_LEN   = 24;
     static constexpr int N_EXPERTS = 8;
     static constexpr int K_MODES   = 12;
     static constexpr int N_GRID    = 64;
-    static constexpr int SWIGLU_FF = 128;
-    static constexpr int MRL_DIMS[3] = {16, 32, 64};
+    static constexpr int SWIGLU_FF = 2 * D_;
+    static constexpr int MRL_DIMS[3] = {D_ / 4, D_ / 2, D_};
 
     struct alignas(32) Vec : std::array<float, D_MODEL> {};
 
@@ -105,9 +110,9 @@ public:
 
     static Vec apply_rotary(const Vec& x, int pos) {
         Vec y = x;
-        float c[D_MODEL / 2], s[D_MODEL / 2];
-        rotary::rotary_cs(pos, D_MODEL, c, s);
-        rotary::apply_rotary_heads(y.data(), 1, D_MODEL, c, s);
+        float c[32], s[32];
+        rotary::rotary_cs(pos, 64, c, s);
+        rotary::apply_rotary_heads(y.data(), N_HEADS, 64, c, s);
         return y;
     }
 
@@ -145,17 +150,19 @@ public:
 
     // A replica for data-parallel training (hogwild_trainer.hpp): it shares the embedding, the head and the spline field of `primary`, and has its own copy
     // of every other weight, its own caches and its own generator.
-    DenseLerchTransformer(DenseLerchTransformer& primary, unsigned seed) : E_(primary.E_), W_head_(primary.W_head_), field_(primary.field_), rng_(seed) {
+    DenseLerchTransformerT(DenseLerchTransformerT& primary, unsigned seed) : E_(primary.E_), W_head_(primary.W_head_), field_(primary.field_), rng_(seed), tied_(primary.tied_) {
         layers_ = primary.layers_;
         use_rms_norm = primary.use_rms_norm; use_swiglu = primary.use_swiglu; matryoshka = primary.matryoshka;
         swiglu_lr_scale = primary.swiglu_lr_scale; mrl_weight = primary.mrl_weight;
     }
 
-    DenseLerchTransformer() : rng_(42) {
-        E_own_.resize(VOCAB); H_own_.resize(VOCAB); E_ = E_own_.data(); W_head_ = H_own_.data();
+    // tie_weights: the head is the embedding (one table of VOCAB rows instead of two, the weight tying of Press and Wolf 2017); the stored files then hold one table
+    explicit DenseLerchTransformerT(bool tie_weights = false) : rng_(42), tied_(tie_weights) {
+        E_own_.resize(VOCAB); E_ = E_own_.data();
+        if (tied_) W_head_ = E_; else { H_own_.resize(VOCAB); W_head_ = H_own_.data(); }
         std::normal_distribution<float> nd(0.0f, 0.06f);
         for (uint32_t v = 0; v < VOCAB; ++v)
-            for (int i = 0; i < D_MODEL; ++i) { E_[v][i] = nd(rng_); W_head_[v][i] = nd(rng_); }
+            for (int i = 0; i < D_MODEL; ++i) { E_[v][i] = nd(rng_); if (!tied_) W_head_[v][i] = nd(rng_); }
 
         std::array<std::array<cd, N_EXPERTS>, 1> base_modes{};
         std::array<std::array<cd, K_MODES>, N_EXPERTS> shared_modes{};
@@ -183,7 +190,8 @@ public:
                     b.Wq[i][j] = nd(rng_); b.Wk[i][j] = nd(rng_); b.Wv[i][j] = nd(rng_); b.Wo[i][j] = nd(rng_);
                 }
             { std::mt19937 rs(7001u + unsigned(l));   // its own generator: the draws of rng_ (and so the other weights) do not depend on the option
-              std::normal_distribution<float> nf(0.0f, 0.1f), no(0.0f, 0.02f);
+              const float wscale = std::sqrt(64.0f / float(D_MODEL));   // the spread of the weights follows 1 / sqrt(width): the values of the width 64 are the reference
+              std::normal_distribution<float> nf(0.0f, 0.1f * wscale), no(0.0f, 0.02f * wscale);
               for (auto& w : b.ffn.W) w = nf(rs); for (auto& w : b.ffn.V) w = nf(rs); for (auto& w : b.ffn.W2) w = no(rs); }
             for (int e = 0; e < N_EXPERTS; ++e) {
                 b.experts[e].tau = 12.0 + e * 3.1 + l * 0.7;
@@ -208,7 +216,7 @@ public:
             Vec q = matvec(b.Wq, b.last_xn1), k = matvec(b.Wk, b.last_xn1), v = matvec(b.Wv, b.last_xn1);
 
             Vec ctx{};
-            rotary::step_static<CTX_LEN, D_MODEL, 1>(q.data(), k.data(), v.data(), b.cache, pos_, ctx.data(), slot, valid);
+            rotary::step_static<CTX_LEN, D_MODEL, N_HEADS>(q.data(), k.data(), v.data(), b.cache, pos_, ctx.data(), slot, valid);
             b.last_ctx = ctx;
             Vec ao = matvec(b.Wo, ctx);
             for (int i = 0; i < D_MODEL; ++i) x[i] += ao[i];
@@ -359,8 +367,43 @@ public:
         for (auto& b : layers_) b.cache.clear();
     }
 
+    // The file of the weights. Version 3 (written by save_weights): a header "DAIT", the version, the width, the layers, the tokens and the flags (tied,
+    // SwiGLU, RMSNorm, Matryoshka), then the embedding (and the head if it is not tied) and per layer the projections Wq Wk Wv Wo, per expert gate, w_re, w_im and
+    // tau (double), and with SwiGLU the matrices W, V, W2: everything the training changes, so that it can go on after a load. The older files (the bundled
+    // weights) have no header and hold only the embedding, the head, the projections and, per expert, gate and w_re: they are read when the model is the
+    // one of 64 coordinates and 4 layers, not tied.
+    static constexpr uint32_t FILE_VERSION = 3;
+
     bool load_weights(const std::string& path) {
         std::ifstream f(path, std::ios::binary); if (!f) return false;
+        char magic[4] = {0, 0, 0, 0};
+        f.read(magic, 4);
+        if (std::string(magic, 4) == "DAIT") {
+            uint32_t h[6];
+            f.read(reinterpret_cast<char*>(h), sizeof h);
+            if (!f || h[0] != FILE_VERSION || int(h[1]) != D_MODEL || int(h[2]) != N_LAYERS || int(h[3]) != VOCAB || bool(h[4] & 1u) != tied_) return false;
+            use_swiglu = (h[4] & 2u) != 0; use_rms_norm = (h[4] & 4u) != 0; matryoshka = (h[4] & 8u) != 0;
+            f.read(reinterpret_cast<char*>(E_), std::streamsize(VOCAB) * sizeof(Vec));
+            if (!tied_) f.read(reinterpret_cast<char*>(W_head_), std::streamsize(VOCAB) * sizeof(Vec));
+            for (auto& b : layers_) {
+                f.read(reinterpret_cast<char*>(&b.Wq), sizeof(b.Wq)); f.read(reinterpret_cast<char*>(&b.Wk), sizeof(b.Wk));
+                f.read(reinterpret_cast<char*>(&b.Wv), sizeof(b.Wv)); f.read(reinterpret_cast<char*>(&b.Wo), sizeof(b.Wo));
+                for (auto& ex : b.experts) {
+                    f.read(reinterpret_cast<char*>(&ex.gate), sizeof(Vec)); f.read(reinterpret_cast<char*>(&ex.w_re), sizeof(Vec));
+                    f.read(reinterpret_cast<char*>(&ex.w_im), sizeof(Vec)); f.read(reinterpret_cast<char*>(&ex.tau), sizeof(double));
+                }
+                if (use_swiglu) {
+                    f.read(reinterpret_cast<char*>(b.ffn.W.data()), std::streamsize(b.ffn.W.size() * sizeof(float)));
+                    f.read(reinterpret_cast<char*>(b.ffn.V.data()), std::streamsize(b.ffn.V.size() * sizeof(float)));
+                    f.read(reinterpret_cast<char*>(b.ffn.W2.data()), std::streamsize(b.ffn.W2.size() * sizeof(float)));
+                }
+            }
+            if (!f) return false;
+            refresh_jets();
+            return true;
+        }
+        if (D_MODEL != 64 || N_LAYERS != 4 || tied_) return false;
+        f.clear(); f.seekg(0);
         f.read(reinterpret_cast<char*>(E_), VOCAB * sizeof(Vec));
         f.read(reinterpret_cast<char*>(W_head_), VOCAB * sizeof(Vec));
         for (int l = 0; l < N_LAYERS; ++l) {
@@ -374,41 +417,34 @@ public:
                 f.read(reinterpret_cast<char*>(&b.experts[e].w_re), sizeof(b.experts[e].w_re));
             }
         }
-        const bool legacy_ok = bool(f);
-        if (legacy_ok && use_swiglu) {
-            for (int l = 0; l < N_LAYERS; ++l) {
-                auto& ff = layers_[l].ffn;
-                f.read(reinterpret_cast<char*>(ff.W.data()), ff.W.size() * sizeof(float));
-                f.read(reinterpret_cast<char*>(ff.V.data()), ff.V.size() * sizeof(float));
-                f.read(reinterpret_cast<char*>(ff.W2.data()), ff.W2.size() * sizeof(float));
-            }
-        }
-        return legacy_ok;
+        const bool ok = bool(f);
+        if (ok) refresh_jets();
+        return ok;
     }
 
     void save_weights(const std::string& path) const {
         std::ofstream f(path, std::ios::binary);
-        f.write(reinterpret_cast<const char*>(E_), VOCAB * sizeof(Vec));
-        f.write(reinterpret_cast<const char*>(W_head_), VOCAB * sizeof(Vec));
-        for (int l = 0; l < N_LAYERS; ++l) {
-            const auto& b = layers_[l];
-            f.write(reinterpret_cast<const char*>(&b.Wq), sizeof(b.Wq));
-            f.write(reinterpret_cast<const char*>(&b.Wk), sizeof(b.Wk));
-            f.write(reinterpret_cast<const char*>(&b.Wv), sizeof(b.Wv));
-            f.write(reinterpret_cast<const char*>(&b.Wo), sizeof(b.Wo));
-            for (int e = 0; e < N_EXPERTS; ++e) {
-                f.write(reinterpret_cast<const char*>(&b.experts[e].gate), sizeof(Vec));
-                f.write(reinterpret_cast<const char*>(&b.experts[e].w_re), sizeof(b.experts[e].w_re));
+        f.write("DAIT", 4);
+        const uint32_t h[6] = {FILE_VERSION, uint32_t(D_MODEL), uint32_t(N_LAYERS), uint32_t(VOCAB),
+                               (tied_ ? 1u : 0u) | (use_swiglu ? 2u : 0u) | (use_rms_norm ? 4u : 0u) | (matryoshka ? 8u : 0u), 0u};
+        f.write(reinterpret_cast<const char*>(h), sizeof h);
+        f.write(reinterpret_cast<const char*>(E_), std::streamsize(VOCAB) * sizeof(Vec));
+        if (!tied_) f.write(reinterpret_cast<const char*>(W_head_), std::streamsize(VOCAB) * sizeof(Vec));
+        for (const auto& b : layers_) {
+            f.write(reinterpret_cast<const char*>(&b.Wq), sizeof(b.Wq)); f.write(reinterpret_cast<const char*>(&b.Wk), sizeof(b.Wk));
+            f.write(reinterpret_cast<const char*>(&b.Wv), sizeof(b.Wv)); f.write(reinterpret_cast<const char*>(&b.Wo), sizeof(b.Wo));
+            for (const auto& ex : b.experts) {
+                f.write(reinterpret_cast<const char*>(&ex.gate), sizeof(Vec)); f.write(reinterpret_cast<const char*>(&ex.w_re), sizeof(Vec));
+                f.write(reinterpret_cast<const char*>(&ex.w_im), sizeof(Vec)); f.write(reinterpret_cast<const char*>(&ex.tau), sizeof(double));
+            }
+            if (use_swiglu) {
+                f.write(reinterpret_cast<const char*>(b.ffn.W.data()), std::streamsize(b.ffn.W.size() * sizeof(float)));
+                f.write(reinterpret_cast<const char*>(b.ffn.V.data()), std::streamsize(b.ffn.V.size() * sizeof(float)));
+                f.write(reinterpret_cast<const char*>(b.ffn.W2.data()), std::streamsize(b.ffn.W2.size() * sizeof(float)));
             }
         }
-        if (use_swiglu)
-            for (int l = 0; l < N_LAYERS; ++l) {
-                const auto& ff = layers_[l].ffn;
-                f.write(reinterpret_cast<const char*>(ff.W.data()), ff.W.size() * sizeof(float));
-                f.write(reinterpret_cast<const char*>(ff.V.data()), ff.V.size() * sizeof(float));
-                f.write(reinterpret_cast<const char*>(ff.W2.data()), ff.W2.size() * sizeof(float));
-            }
     }
+
 
     std::vector<Vec> E_own_, H_own_;       // the storage, empty in a replica
     Vec* E_ = nullptr;                     // the embedding and the head, shared by the replicas
@@ -417,9 +453,21 @@ public:
     std::array<Block, N_LAYERS> layers_{};
     int pos_ = 0;
     bool use_rms_norm = false, use_swiglu = false, matryoshka = false;
-    float swiglu_lr_scale = 0.01f;   // the learning rate of the SwiGLU weights is this times the one of train_step (0.05 diverged with all three options on)
+    float swiglu_lr_scale = 0.01f * 64.0f / float(D_);   // the learning rate of the SwiGLU weights is this times the one of train_step (0.05 diverged with all three options on at width 64; the scale falls with the width)
     float mrl_weight = 1.0f;         // c_m of Eq.(1) of Kusupati et al. 2022, the same for every prefix size
     std::mt19937 rng_;
+    bool tied_ = false;
+
+    bool tied() const { return tied_; }
+    // the trainable weights: the tables (one if tied), and per layer the projections, the experts (gate, w_re, w_im, tau) and, with use_swiglu, the SwiGLU
+    std::size_t param_count() const {
+        const std::size_t D = D_MODEL, V = VOCAB;
+        std::size_t n = (tied_ ? 1 : 2) * V * D;
+        n += std::size_t(N_LAYERS) * (4 * D * D + std::size_t(N_EXPERTS) * (3 * D + 1) + (use_swiglu ? 3 * D * std::size_t(SWIGLU_FF) : 0));
+        return n;
+    }
 };
+
+using DenseLerchTransformer = DenseLerchTransformerT<>;
 }
 #endif

@@ -6,8 +6,10 @@
 #ifndef DENSE_AI_SWIGLU_HPP
 #define DENSE_AI_SWIGLU_HPP
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
+#include "simd_dot.hpp"
 
 namespace dense_ai {
 
@@ -26,41 +28,45 @@ struct SwiGLU {
        : d_model(d_model_), d_ff(d_ff_), W(size_t(d_model_) * d_ff_), V(size_t(d_model_) * d_ff_), W2(size_t(d_ff_) * d_model_),
          gW(W.size(), 0.0f), gV(V.size(), 0.0f), gW2(W2.size(), 0.0f), x_(d_model_), a_(d_ff_), c_(d_ff_), act_(d_ff_), h_(d_ff_) {}
 
+   // The loops walk the matrices row by row (the order in which they are stored), so that the inner loops are products of contiguous arrays that a compiler
+   // vectorizes; the sums of dot products use simd_dot.hpp.
    void forward(const float* x, float* y)
    {
       for (int i = 0; i < d_model; ++i) x_[i] = x[i];
-      for (int j = 0; j < d_ff; ++j) {
-         double a = 0.0, c = 0.0;
-         for (int i = 0; i < d_model; ++i) { a += double(x[i]) * W[size_t(i) * d_ff + j]; c += double(x[i]) * V[size_t(i) * d_ff + j]; }
-         a_[j] = float(a); c_[j] = float(c); act_[j] = silu(a_[j]); h_[j] = act_[j] * c_[j];
-      }
+      std::fill(a_.begin(), a_.end(), 0.0f);
+      std::fill(c_.begin(), c_.end(), 0.0f);
       for (int i = 0; i < d_model; ++i) {
-         double s = 0.0;
-         for (int j = 0; j < d_ff; ++j) s += double(h_[j]) * W2[size_t(j) * d_model + i];
-         y[i] = float(s);
+         const float xi = x[i];
+         const float* w = &W[size_t(i) * d_ff];
+         const float* v = &V[size_t(i) * d_ff];
+         for (int j = 0; j < d_ff; ++j) { a_[j] += xi * w[j]; c_[j] += xi * v[j]; }
+      }
+      for (int j = 0; j < d_ff; ++j) { act_[j] = silu(a_[j]); h_[j] = act_[j] * c_[j]; }
+      std::fill(y, y + d_model, 0.0f);
+      for (int j = 0; j < d_ff; ++j) {
+         const float hj = h_[j];
+         const float* w2 = &W2[size_t(j) * d_model];
+         for (int i = 0; i < d_model; ++i) y[i] += hj * w2[i];
       }
    }
 
    void backward(const float* g, float* dx)
    {
-      std::vector<float> dh(d_ff), d_a(d_ff), d_c(d_ff);
+      std::vector<float> d_a(d_ff), d_c(d_ff);
       for (int j = 0; j < d_ff; ++j) {
-         double s = 0.0;
-         for (int i = 0; i < d_model; ++i) s += double(g[i]) * W2[size_t(j) * d_model + i];
-         dh[j] = float(s);
-         d_c[j] = dh[j] * act_[j];
-         d_a[j] = dh[j] * c_[j] * silu_grad(a_[j]);
+         const float dh = dot(&W2[size_t(j) * d_model], g, size_t(d_model));
+         d_c[j] = dh * act_[j];
+         d_a[j] = dh * c_[j] * silu_grad(a_[j]);
+         const float hj = h_[j];
+         float* gw2 = &gW2[size_t(j) * d_model];
+         for (int i = 0; i < d_model; ++i) gw2[i] += hj * g[i];
       }
-      for (int j = 0; j < d_ff; ++j)
-         for (int i = 0; i < d_model; ++i) {
-            gW2[size_t(j) * d_model + i] += h_[j] * g[i];
-            gW[size_t(i) * d_ff + j] += x_[i] * d_a[j];
-            gV[size_t(i) * d_ff + j] += x_[i] * d_c[j];
-         }
       for (int i = 0; i < d_model; ++i) {
-         double s = 0.0;
-         for (int j = 0; j < d_ff; ++j) s += double(d_a[j]) * W[size_t(i) * d_ff + j] + double(d_c[j]) * V[size_t(i) * d_ff + j];
-         dx[i] = float(s);
+         const float xi = x_[i];
+         float* gw = &gW[size_t(i) * d_ff];
+         float* gv = &gV[size_t(i) * d_ff];
+         for (int j = 0; j < d_ff; ++j) { gw[j] += xi * d_a[j]; gv[j] += xi * d_c[j]; }
+         dx[i] = dot(&W[size_t(i) * d_ff], d_a.data(), size_t(d_ff)) + dot(&V[size_t(i) * d_ff], d_c.data(), size_t(d_ff));
       }
    }
 
