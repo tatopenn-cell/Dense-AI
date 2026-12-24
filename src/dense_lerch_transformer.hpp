@@ -17,6 +17,7 @@
 #include <complex>
 #include <cstdint>
 #include <fstream>
+#include <memory>
 #include <random>
 #include <thread>
 #include <utility>
@@ -142,8 +143,16 @@ public:
         return acc;
     }
 
+    // A replica for data-parallel training (hogwild_trainer.hpp): it shares the embedding, the head and the spline field of `primary`, and has its own copy
+    // of every other weight, its own caches and its own generator.
+    DenseLerchTransformer(DenseLerchTransformer& primary, unsigned seed) : E_(primary.E_), W_head_(primary.W_head_), field_(primary.field_), rng_(seed) {
+        layers_ = primary.layers_;
+        use_rms_norm = primary.use_rms_norm; use_swiglu = primary.use_swiglu; matryoshka = primary.matryoshka;
+        swiglu_lr_scale = primary.swiglu_lr_scale; mrl_weight = primary.mrl_weight;
+    }
+
     DenseLerchTransformer() : rng_(42) {
-        E_.resize(VOCAB); W_head_.resize(VOCAB);
+        E_own_.resize(VOCAB); H_own_.resize(VOCAB); E_ = E_own_.data(); W_head_ = H_own_.data();
         std::normal_distribution<float> nd(0.0f, 0.06f);
         for (uint32_t v = 0; v < VOCAB; ++v)
             for (int i = 0; i < D_MODEL; ++i) { E_[v][i] = nd(rng_); W_head_[v][i] = nd(rng_); }
@@ -178,7 +187,7 @@ public:
               for (auto& w : b.ffn.W) w = nf(rs); for (auto& w : b.ffn.V) w = nf(rs); for (auto& w : b.ffn.W2) w = no(rs); }
             for (int e = 0; e < N_EXPERTS; ++e) {
                 b.experts[e].tau = 12.0 + e * 3.1 + l * 0.7;
-                b.experts[e].cached_jet = field_.sample_jet_f(b.experts[e].tau);
+                b.experts[e].cached_jet = field_->sample_jet_f(b.experts[e].tau);
                 for (int i = 0; i < D_MODEL; ++i) {
                     b.experts[e].gate[i] = nd(rng_);
                     b.experts[e].w_re[i] = 0.25f + nd(rng_); b.experts[e].w_im[i] = nd(rng_);
@@ -236,12 +245,13 @@ public:
             }
         }
         ++pos_;
-        if ((pos_ & 127) == 0) for (auto& b : layers_) for (auto& ex : b.experts) ex.cached_jet = field_.sample_jet_f(ex.tau);
+        if ((pos_ & 127) == 0) for (auto& b : layers_) for (auto& ex : b.experts) ex.cached_jet = field_->sample_jet_f(ex.tau);
         return norm(x);
     }
 
     // Full 4-layer backprop through Attention (Wo, Wv) + Top-2 Lerch-MoE + Token Embedding
-    double train_step(uint32_t tok, uint32_t target, float lr, const std::vector<uint32_t>& neg_table) {
+    double train_step(uint32_t tok, uint32_t target, float lr, const std::vector<uint32_t>& neg_table, float shared_scale = 1.0f) {
+        const float lr_sh = lr * shared_scale;   // the rows of the embedding and of the head, which the replicas share, use this rate
         Vec h = forward_step(tok);
         if (target >= VOCAB || neg_table.empty()) return 0.0;
 
@@ -274,7 +284,7 @@ public:
                 for (int n = 0; n <= N_NEG; ++n) {
                     const float gr = (pm[n] - (n == 0 ? 1.0f : 0.0f)) * mrl_weight;
                     auto& wh = W_head_[cand[n]];
-                    for (int i = 0; i < m; ++i) { g[i] += gr * wh[i]; wh[i] -= lr * gr * h[i]; }
+                    for (int i = 0; i < m; ++i) { g[i] += gr * wh[i]; wh[i] -= lr_sh * gr * h[i]; }
                 }
             }
             probs[0] = prob0_full;
@@ -283,7 +293,7 @@ public:
             uint32_t v = cand[n];
             float gr = probs[n] - (n == 0 ? 1.0f : 0.0f);
             auto& wh = W_head_[v];
-            for (int i = 0; i < D_MODEL; ++i) { g[i] += gr * wh[i]; wh[i] -= lr * gr * h[i]; }
+            for (int i = 0; i < D_MODEL; ++i) { g[i] += gr * wh[i]; wh[i] -= lr_sh * gr * h[i]; }
         }
 
         // Backprop through all 4 deep blocks (stabilized by TwoSum LayerNorm!)
@@ -326,9 +336,23 @@ public:
                 for (int j = 0; j < D_MODEL; ++j)
                     b.Wv[i][j] -= (0.25f * lr) * g_ctx[i] * b.last_xn1[j];
         }
-        for (int i = 0; i < D_MODEL; ++i) E_[tok][i] -= (0.5f * lr) * g[i];
+        for (int i = 0; i < D_MODEL; ++i) E_[tok][i] -= (0.5f * lr_sh) * g[i];
         return -std::log(std::max(probs[0], 1e-12f));
     }
+
+    // Every weight that a replica owns (all but the embedding and the head): f(pointer, count) for the arrays of floats, g(pointer) for the tau of an expert.
+    // Used by the trainer to average the replicas.
+    template <class F, class G>
+    void for_each_param(F&& f, G&& g) {
+        for (auto& b : layers_) {
+            f(b.Wq[0].data(), std::size_t(D_MODEL) * D_MODEL); f(b.Wk[0].data(), std::size_t(D_MODEL) * D_MODEL);
+            f(b.Wv[0].data(), std::size_t(D_MODEL) * D_MODEL); f(b.Wo[0].data(), std::size_t(D_MODEL) * D_MODEL);
+            for (auto& ex : b.experts) { f(ex.gate.data(), std::size_t(D_MODEL)); f(ex.w_re.data(), std::size_t(D_MODEL)); f(ex.w_im.data(), std::size_t(D_MODEL)); g(&ex.tau); }
+            if (use_swiglu) { f(b.ffn.W.data(), b.ffn.W.size()); f(b.ffn.V.data(), b.ffn.V.size()); f(b.ffn.W2.data(), b.ffn.W2.size()); }
+        }
+    }
+    // after the weights changed: the jets of the experts follow their tau
+    void refresh_jets() { for (auto& b : layers_) for (auto& ex : b.experts) ex.cached_jet = field_->sample_jet_f(ex.tau); }
 
     void reset_kv() {
         pos_ = 0;
@@ -337,8 +361,8 @@ public:
 
     bool load_weights(const std::string& path) {
         std::ifstream f(path, std::ios::binary); if (!f) return false;
-        f.read(reinterpret_cast<char*>(E_.data()), VOCAB * sizeof(Vec));
-        f.read(reinterpret_cast<char*>(W_head_.data()), VOCAB * sizeof(Vec));
+        f.read(reinterpret_cast<char*>(E_), VOCAB * sizeof(Vec));
+        f.read(reinterpret_cast<char*>(W_head_), VOCAB * sizeof(Vec));
         for (int l = 0; l < N_LAYERS; ++l) {
             auto& b = layers_[l];
             f.read(reinterpret_cast<char*>(&b.Wq), sizeof(b.Wq));
@@ -364,8 +388,8 @@ public:
 
     void save_weights(const std::string& path) const {
         std::ofstream f(path, std::ios::binary);
-        f.write(reinterpret_cast<const char*>(E_.data()), VOCAB * sizeof(Vec));
-        f.write(reinterpret_cast<const char*>(W_head_.data()), VOCAB * sizeof(Vec));
+        f.write(reinterpret_cast<const char*>(E_), VOCAB * sizeof(Vec));
+        f.write(reinterpret_cast<const char*>(W_head_), VOCAB * sizeof(Vec));
         for (int l = 0; l < N_LAYERS; ++l) {
             const auto& b = layers_[l];
             f.write(reinterpret_cast<const char*>(&b.Wq), sizeof(b.Wq));
@@ -386,8 +410,10 @@ public:
             }
     }
 
-    std::vector<Vec> E_, W_head_;
-    CriticalLerchField field_{};
+    std::vector<Vec> E_own_, H_own_;       // the storage, empty in a replica
+    Vec* E_ = nullptr;                     // the embedding and the head, shared by the replicas
+    Vec* W_head_ = nullptr;
+    std::shared_ptr<const CriticalLerchField> field_ = std::make_shared<const CriticalLerchField>();
     std::array<Block, N_LAYERS> layers_{};
     int pos_ = 0;
     bool use_rms_norm = false, use_swiglu = false, matryoshka = false;
