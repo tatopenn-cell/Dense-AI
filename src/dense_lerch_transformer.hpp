@@ -72,6 +72,11 @@ public:
         Vec last_x{}, last_xn1{}, last_ctx{}, last_x_mid{}, last_xn2{};
         int b0 = 0, b1 = 1;
         std::array<Vec, 2> last_lerch_feat{}, last_lerch_dtau{};
+        // what the exact backward needs: the rotated query, the attention weights, the row of the cache written by this step, the position, the x after the MoE
+        Vec last_q{}, last_x_moe{};
+        std::array<float, N_HEADS * CTX_LEN> last_P{};
+        int last_slot = 0, last_valid = 1, last_pos = 0;
+        Vec pw_o{}, pw_v{};   // the vectors of the power iteration that follows the largest singular value of Wo and Wv
     };
 
     // Compensated float32 LayerNorm (shift x - x[0] + local centre + TwoSum compensated sum)
@@ -153,7 +158,7 @@ public:
     DenseLerchTransformerT(DenseLerchTransformerT& primary, unsigned seed) : E_(primary.E_), W_head_(primary.W_head_), field_(primary.field_), rng_(seed), tied_(primary.tied_) {
         layers_ = primary.layers_;
         use_rms_norm = primary.use_rms_norm; use_swiglu = primary.use_swiglu; matryoshka = primary.matryoshka;
-        swiglu_lr_scale = primary.swiglu_lr_scale; mrl_weight = primary.mrl_weight;
+        swiglu_lr_scale = primary.swiglu_lr_scale; mrl_weight = primary.mrl_weight; clip_norm = primary.clip_norm; contraction = primary.contraction; exact_backward = primary.exact_backward; attn_lr_scale = primary.attn_lr_scale;
     }
 
     // tie_weights: the head is the embedding (one table of VOCAB rows instead of two, the weight tying of Press and Wolf 2017); the stored files then hold one table
@@ -216,7 +221,8 @@ public:
             Vec q = matvec(b.Wq, b.last_xn1), k = matvec(b.Wk, b.last_xn1), v = matvec(b.Wv, b.last_xn1);
 
             Vec ctx{};
-            rotary::step_static<CTX_LEN, D_MODEL, N_HEADS>(q.data(), k.data(), v.data(), b.cache, pos_, ctx.data(), slot, valid);
+            rotary::step_static<CTX_LEN, D_MODEL, N_HEADS>(q.data(), k.data(), v.data(), b.cache, pos_, ctx.data(), slot, valid, b.last_P.data());
+            b.last_q = q; b.last_slot = slot; b.last_valid = valid; b.last_pos = pos_;
             b.last_ctx = ctx;
             Vec ao = matvec(b.Wo, ctx);
             for (int i = 0; i < D_MODEL; ++i) x[i] += ao[i];
@@ -246,6 +252,7 @@ public:
                     x[2*q] += wg[idx] * er; x[2*q+1] += wg[idx] * ei;
                 }
             }
+            b.last_x_moe = x;
             if (use_swiglu) {
                 Vec xn3 = norm(x), f;
                 b.ffn.forward(xn3.data(), f.data());
@@ -254,6 +261,7 @@ public:
         }
         ++pos_;
         if ((pos_ & 127) == 0) for (auto& b : layers_) for (auto& ex : b.experts) ex.cached_jet = field_->sample_jet_f(ex.tau);
+        final_x_ = x;
         return norm(x);
     }
 
@@ -304,10 +312,13 @@ public:
             for (int i = 0; i < D_MODEL; ++i) { g[i] += gr * wh[i]; wh[i] -= lr_sh * gr * h[i]; }
         }
 
+        clip_signal(g);
+        if (exact_backward) { backward_exact(tok, g, lr, lr_sh); return -std::log(std::max(probs[0], 1e-12f)); }
         // Backprop through all 4 deep blocks (stabilized by TwoSum LayerNorm!)
         float wg[2] = {0.65f, 0.35f};
         for (int l = N_LAYERS - 1; l >= 0; --l) {
             auto& b = layers_[l];
+            clip_signal(g);
             if (use_swiglu) {
                 Vec dxn3;
                 b.ffn.backward_sgd(g.data(), dxn3.data(), swiglu_lr_scale * lr);
@@ -343,6 +354,158 @@ public:
         }
         for (int i = 0; i < D_MODEL; ++i) E_[tok][i] -= (0.5f * lr_sh) * g[i];
         return -std::log(std::max(probs[0], 1e-12f));
+    }
+
+    // The input gradient of a norm: dx = J^T dy, for the one the model uses (stable LayerNorm or RMSNorm), at the input x.
+    Vec norm_backward(const Vec& x, const Vec& dy) const {
+        Vec dx;
+        if (use_rms_norm) {
+            double ss = 0.0;
+            for (int i = 0; i < D_MODEL; ++i) ss += double(x[i]) * x[i];
+            const double rms = std::sqrt(ss / D_MODEL + 1e-5);
+            double m = 0.0;
+            for (int i = 0; i < D_MODEL; ++i) m += double(dy[i]) * (x[i] / rms);
+            m /= D_MODEL;
+            for (int i = 0; i < D_MODEL; ++i) dx[i] = float((dy[i] - (x[i] / rms) * m) / rms);
+        } else {
+            double mean = 0.0;
+            for (int i = 0; i < D_MODEL; ++i) mean += x[i];
+            mean /= D_MODEL;
+            double var = 0.0;
+            for (int i = 0; i < D_MODEL; ++i) var += (x[i] - mean) * (x[i] - mean);
+            var /= D_MODEL;
+            const double inv = 1.0 / std::sqrt(std::max(var, 0.0) + 1e-6);
+            double m1 = 0.0, m2 = 0.0;
+            for (int i = 0; i < D_MODEL; ++i) { const double xh = (x[i] - mean) * inv; m1 += dy[i]; m2 += double(dy[i]) * xh; }
+            m1 /= D_MODEL; m2 /= D_MODEL;
+            for (int i = 0; i < D_MODEL; ++i) dx[i] = float(inv * (dy[i] - m1 - (x[i] - mean) * inv * m2));
+        }
+        return dx;
+    }
+
+    // The gradient of the step, from the head back to the embedding, with the weights updated as it goes (plain SGD). It is the gradient of the loss of this token
+    // through the last norm, the SwiGLU, the Lerch experts (their input too: the polynomial of the modes in the phase of the pair, differentiated), the attention
+    // (Wq, Wk, Wv, Wo; the rows of the cache written by the earlier tokens are constants) and the norms. The choice of the two experts is not differentiated.
+    void backward_exact(uint32_t tok, Vec g, float lr, float lr_sh) {
+        const float wg[2] = {0.65f, 0.35f};
+        const float alr = attn_lr_scale * lr;
+        g = norm_backward(final_x_, g);
+        for (int l = N_LAYERS - 1; l >= 0; --l) {
+            auto& b = layers_[l];
+            clip_signal(g);
+            if (use_swiglu) {
+                Vec dxn3;
+                b.ffn.backward_sgd(g.data(), dxn3.data(), swiglu_lr_scale * lr);
+                const Vec dm = norm_backward(b.last_x_moe, dxn3);
+                for (int i = 0; i < D_MODEL; ++i) g[i] += dm[i];
+            }
+            // the Lerch experts: g is the gradient on x after them; their input is xn2
+            Vec dxn2{};
+            const int top[2] = {b.b0, b.b1};
+            for (int idx = 0; idx < 2; ++idx) {
+                auto& ex = b.experts[top[idx]];
+                const auto& jf = ex.cached_jet;
+                const float slr = 0.35f * lr * wg[idx];
+                for (int q = 0; q < D_MODEL / 2; ++q) {
+                    const float gr = g[2 * q], gi = g[2 * q + 1];
+                    const float fr = b.last_lerch_feat[idx][2 * q], fi = b.last_lerch_feat[idx][2 * q + 1];
+                    const float dr = b.last_lerch_dtau[idx][2 * q], di = b.last_lerch_dtau[idx][2 * q + 1];
+                    const float wr = ex.w_re[q], wi = ex.w_im[q];
+                    // the gradient on the feature f (complex): wg * conj(w) * g
+                    const float dfr = wg[idx] * (gr * wr + gi * wi), dfi = wg[idx] * (-gr * wi + gi * wr);
+                    // through f = P(u), u = z / (|z| + eps): the derivative of the polynomial of the modes, in the unit phasor
+                    const float x = b.last_xn2[2 * q], y = b.last_xn2[2 * q + 1];
+                    const float s = std::sqrt(x * x + y * y), inv_r = 1.0f / (s + 1e-6f), ur = x * inv_r, ui = y * inv_r;
+                    float pr = 0.0f, pi = 0.0f;   // P'(u) = sum k c_k u^(k-1), by Horner
+                    for (int k = K_MODES - 1; k >= 1; --k) {
+                        const float nr = pr * ur - pi * ui + float(k) * jf.cr[k], ni = pr * ui + pi * ur + float(k) * jf.ci[k];
+                        pr = nr; pi = ni;
+                    }
+                    const float gur = pr * dfr + pi * dfi, gui = pr * dfi - pi * dfr;   // conj(P') * df
+                    if (s > 0.0f) {
+                        const float proj = gur * x + gui * y;                          // gu . z: u = z / (|z| + eps), the term of the derivative of |z|
+                        dxn2[2 * q] += inv_r * gur - inv_r * inv_r * proj * (x / s);
+                        dxn2[2 * q + 1] += inv_r * gui - inv_r * inv_r * proj * (y / s);
+                    }
+                    const float d_tau = gr * (dr * wr - di * wi) + gi * (dr * wi + di * wr);
+                    ex.gate[2 * q] -= 0.05f * slr * gr * x;
+                    ex.gate[2 * q + 1] -= 0.05f * slr * gi * y;
+                    ex.w_re[q] -= slr * (gr * fr + gi * fi);
+                    ex.w_im[q] -= slr * (gi * fr - gr * fi);
+                    ex.tau = std::clamp(ex.tau - double(0.05f * slr * d_tau), 10.5, 41.5);
+                }
+            }
+            { const Vec dm = norm_backward(b.last_x_mid, dxn2); for (int i = 0; i < D_MODEL; ++i) g[i] += dm[i]; }
+            // the attention: x_mid = x + Wo ctx
+            Vec g_ctx{};
+            for (int i = 0; i < D_MODEL; ++i)
+                for (int j = 0; j < D_MODEL; ++j) { g_ctx[j] += b.Wo[i][j] * g[i]; b.Wo[i][j] -= alr * g[i] * b.last_ctx[j]; }
+            constexpr int DK = 64;
+            const float scale = 1.0f / std::sqrt(float(DK));
+            Vec dq{}, dk{}, dv{};
+            const int slot = b.last_slot, valid = b.last_valid;
+            for (int h = 0; h < N_HEADS; ++h) {
+                const float* P = &b.last_P[std::size_t(h) * CTX_LEN];
+                const float* gc = g_ctx.data() + h * DK;
+                float dP[CTX_LEN], dS[CTX_LEN], sum = 0.0f;
+                for (int t = 0; t < valid; ++t) { dP[t] = dot(gc, b.cache.v[std::size_t(t)].data() + h * DK, DK); sum += P[t] * dP[t]; }
+                for (int t = 0; t < valid; ++t) dS[t] = P[t] * (dP[t] - sum);
+                for (int t = 0; t < valid; ++t) { const float* kr = b.cache.k[std::size_t(t)].data() + h * DK; for (int i = 0; i < DK; ++i) dq[h * DK + i] += scale * dS[t] * kr[i]; }
+                for (int i = 0; i < DK; ++i) { dk[h * DK + i] = scale * dS[slot] * b.last_q[h * DK + i]; dv[h * DK + i] = P[slot] * gc[i]; }
+            }
+            float c[DK / 2], sn[DK / 2];
+            rotary::rotary_cs(b.last_pos, DK, c, sn);
+            for (int i = 0; i < DK / 2; ++i) sn[i] = -sn[i];
+            rotary::apply_rotary_heads(dq.data(), N_HEADS, DK, c, sn);
+            rotary::apply_rotary_heads(dk.data(), N_HEADS, DK, c, sn);
+            Vec dxn1{};
+            for (int i = 0; i < D_MODEL; ++i)
+                for (int j = 0; j < D_MODEL; ++j) {
+                    dxn1[j] += b.Wq[i][j] * dq[i] + b.Wk[i][j] * dk[i] + b.Wv[i][j] * dv[i];
+                    b.Wq[i][j] -= alr * dq[i] * b.last_xn1[j];
+                    b.Wk[i][j] -= alr * dk[i] * b.last_xn1[j];
+                    b.Wv[i][j] -= alr * dv[i] * b.last_xn1[j];
+                }
+            const Vec dm = norm_backward(b.last_x, dxn1);
+            for (int i = 0; i < D_MODEL; ++i) g[i] += dm[i];
+            if (contraction > 0.0f) { limit_spectral(b.Wo, b.pw_o, contraction); limit_spectral(b.Wv, b.pw_v, contraction); }
+        }
+        for (int i = 0; i < D_MODEL; ++i) E_[tok][i] -= (0.5f * lr_sh) * g[i];
+    }
+
+    // One step of the power iteration on W (warm started from the vector u, that is kept), an estimate of the largest singular value s; if it is above
+    // the radius the whole matrix is scaled by radius / s, so that the map x -> W x does not expand.
+    static void limit_spectral(std::array<Vec, D_MODEL>& W, Vec& u, float radius) {
+        double nu = 0.0;
+        for (int i = 0; i < D_MODEL; ++i) nu += double(u[i]) * u[i];
+        if (nu < 1e-20) { for (int i = 0; i < D_MODEL; ++i) u[i] = float(std::sin(1.0 + 0.7 * i)); nu = 0.0; for (int i = 0; i < D_MODEL; ++i) nu += double(u[i]) * u[i]; }
+        const float inu = float(1.0 / std::sqrt(nu));
+        Vec v{}, w{};
+        for (int i = 0; i < D_MODEL; ++i) for (int j = 0; j < D_MODEL; ++j) v[j] += W[i][j] * u[i] * inu;      // v = W^T u
+        double nv = 0.0;
+        for (int j = 0; j < D_MODEL; ++j) nv += double(v[j]) * v[j];
+        if (nv < 1e-30) return;
+        const float inv = float(1.0 / std::sqrt(nv));
+        for (int j = 0; j < D_MODEL; ++j) v[j] *= inv;
+        for (int i = 0; i < D_MODEL; ++i) w[i] = dot(W[i].data(), v.data(), D_MODEL);                          // w = W v
+        double nw = 0.0;
+        for (int i = 0; i < D_MODEL; ++i) nw += double(w[i]) * w[i];
+        const float s = float(std::sqrt(nw));
+        if (!std::isfinite(s) || s <= 0.0f) return;
+        for (int i = 0; i < D_MODEL; ++i) u[i] = w[i] / s;
+        if (s > radius) { const float f = radius / s; for (int i = 0; i < D_MODEL; ++i) for (int j = 0; j < D_MODEL; ++j) W[i][j] *= f; }
+    }
+
+    // Global-norm clipping of the signal that goes back. The weights are updated while the gradient is computed, so the norm of all the gradients is not known
+    // before the first update; the gradient of every weight of a layer is linear in this signal, and scaling it scales them all together.
+    void clip_signal(Vec& g) {
+        if (!(clip_norm > 0.0f)) return;
+        const float n2 = dot(g.data(), g.data(), D_MODEL);
+        if (n2 > clip_norm * clip_norm) {
+            const float s = clip_norm / std::sqrt(n2);
+            for (int i = 0; i < D_MODEL; ++i) g[i] *= s;
+            ++clipped;
+        }
     }
 
     // Every weight that a replica owns (all but the embedding and the head): f(pointer, count) for the arrays of floats, g(pointer) for the tau of an expert.
@@ -449,7 +612,13 @@ public:
     std::shared_ptr<const CriticalLerchField> field_ = std::make_shared<const CriticalLerchField>();
     std::array<Block, N_LAYERS> layers_{};
     int pos_ = 0;
+    Vec final_x_{};   // the residual stream before the last norm, kept for the backward
     bool use_rms_norm = false, use_swiglu = false, matryoshka = false;
+    bool exact_backward = true;      // the gradient of the step through the norms, the attention (Wq, Wk, Wv, Wo) and the Lerch experts; false: the old truncated one (Wo, Wv only)
+    float attn_lr_scale = 0.3f;      // the rate of the four attention matrices is this times the one of train_step
+    float contraction = 0.0f;        // > 0: after every step the largest singular value of Wo and Wv is brought back to this radius if it exceeds it (0.96 is the radius of the orbit of the experts)
+    float clip_norm = 0.0f;          // > 0: the signal that goes back (the gradient on the activations) is scaled down when its norm exceeds this, at the head and at every layer
+    long long clipped = 0;           // how many times it was
     float swiglu_lr_scale = 0.01f * 64.0f / float(D_);   // the learning rate of the SwiGLU weights is this times the one of train_step (0.05 diverged with all three options on at width 64; the scale falls with the width)
     float mrl_weight = 1.0f;         // c_m of Eq.(1) of Kusupati et al. 2022, the same for every prefix size
     std::mt19937 rng_;

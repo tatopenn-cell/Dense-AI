@@ -31,6 +31,14 @@ inline double linear_scaling(double lr, int batch, int base_batch)
    return lr * double(batch) / double(base_batch);
 }
 
+// Cosine annealing: 1 at the start, 0.1 at the end (a decay to 10 percent of the initial rate): 0.1 + 0.9 (1 + cos(pi t / T)) / 2.
+inline double cosine_decay(double t, double total, double floor_fraction = 0.1)
+{
+   if (total <= 0.0) return 1.0;
+   const double x = std::min(1.0, std::max(0.0, t / total));
+   return floor_fraction + (1.0 - floor_fraction) * 0.5 * (1.0 + std::cos(3.14159265358979323846 * x));
+}
+
 // How the learning rate of the averaged weights grows with the number of replicas k: none (lr), sqrt (lr sqrt(k), the default) or linear (lr k, Goyal et al.:
 // it diverged with 4 and 8 replicas at a base rate of 0.05, and worked at 0.02).
 enum class LrRule { none, sqrt_k, linear };
@@ -38,7 +46,7 @@ enum class LrRule { none, sqrt_k, linear };
 template <class Model>
 class HogwildTrainerT {
 public:
-   struct Result { double mean_loss = 0.0; double seconds = 0.0; double tokens_per_second = 0.0; long long tokens = 0; bool diverged = false; };
+   struct Result { double mean_loss = 0.0; double seconds = 0.0; double tokens_per_second = 0.0; long long tokens = 0; bool diverged = false; long long clipped = 0; };
 
    // primary: the model that keeps the tables and the final weights; k: the number of replicas (the primary is one of them)
    HogwildTrainerT(Model& primary, int k)
@@ -54,12 +62,13 @@ public:
    // streams[r] is the stream of replica r (each of at least two tokens); every replica makes `steps` steps (one token each), in phases of sync_every steps,
    // after which the private weights are averaged. warmup_steps: the steps over which the rate grows from lr to k lr (0: no warmup).
    Result train(const std::vector<std::vector<uint32_t>>& streams, int steps, float lr, const std::vector<uint32_t>& neg_table, int sync_every = 256,
-                int warmup_steps = 0, LrRule rule = LrRule::sqrt_k)
+                int warmup_steps = 0, LrRule rule = LrRule::sqrt_k, bool cosine = false, float clip_norm = 0.0f, float contraction = 0.0f)
    {
       const int k = replicas();
       if (int(streams.size()) != k) throw std::invalid_argument("one stream per replica");
       for (const auto& s : streams) if (s.size() < 2) throw std::invalid_argument("a stream needs two tokens");
       Result res;
+      for (auto* m : replicas_) { m->clip_norm = clip_norm; m->contraction = contraction; m->clipped = 0; }
       std::vector<double> loss(std::size_t(k), 0.0);
       const auto t0 = std::chrono::steady_clock::now();
       int done = 0;
@@ -71,7 +80,9 @@ public:
             const double target = rule == LrRule::linear ? linear_scaling(1.0, k, 1) : std::sqrt(double(k));
             scale = warmup_steps > 0 ? 1.0 + (target - 1.0) * std::min(1.0, double(done) / double(warmup_steps)) : target;
          }
-         const float lr_dense = float(lr * scale), shared = float(1.0 / scale);
+         // cosine annealing: the rate falls from lr to 10 percent of lr over the steps (the shared rows follow it too)
+         const double decay = cosine ? cosine_decay(double(done), double(steps)) : 1.0;
+         const float lr_dense = float(lr * scale * decay), shared = float(1.0 / scale);
          std::vector<std::thread> pool;
          for (int r = 1; r < k; ++r) pool.emplace_back([&, r] { run(r, streams[std::size_t(r)], phase, lr_dense, neg_table, shared, loss[std::size_t(r)]); });
          run(0, streams[0], phase, lr_dense, neg_table, shared, loss[0]);
@@ -81,6 +92,7 @@ public:
          done += phase;
       }
       res.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+      for (auto* m : replicas_) res.clipped += m->clipped;
       for (double l : loss) res.mean_loss += l;
       res.tokens = (long long)done * k;
       res.mean_loss = res.tokens > 0 ? res.mean_loss / double(res.tokens) : 0.0;

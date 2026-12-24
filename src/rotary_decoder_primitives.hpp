@@ -60,10 +60,10 @@ struct StaticKVCache {
 };
 
 // q, k_new, v_new: the projections of the token at position pos, each of width D = n_heads d_k (q and k_new are rotated here);
-// ctx: the merged heads before the output projection. Returns false, and writes nothing, if pos is outside the cache (row = -1, valid = -1),
+// ctx: the merged heads before the output projection; probs (optional, H x L): the attention weights of every head over the first `valid` rows. Returns false, and writes nothing, if pos is outside the cache (row = -1, valid = -1),
 // or if row or valid are outside it.
 template <std::size_t L, std::size_t D, int H>
-inline bool step_static(float* q, float* k_new, const float* v_new, StaticKVCache<L, D>& cache, int pos, float* ctx, int row = -1, int valid = -1)
+inline bool step_static(float* q, float* k_new, const float* v_new, StaticKVCache<L, D>& cache, int pos, float* ctx, int row = -1, int valid = -1, float* probs = nullptr)
 {
    static_assert(D % H == 0 && (D / H) % 2 == 0, "the head width must be even");
    constexpr int dk = int(D) / H;
@@ -87,6 +87,7 @@ inline bool step_static(float* q, float* k_new, const float* v_new, StaticKVCach
       for (int i = 0; i < dk; ++i) ctx[h * dk + i] = 0.0f;
       for (int t = 0; t < valid; ++t) {
          const float w = sc[t] / sum;
+         if (probs) probs[std::size_t(h) * L + std::size_t(t)] = w;
          for (int i = 0; i < dk; ++i) ctx[h * dk + i] += w * cache.v[std::size_t(t)][std::size_t(h * dk + i)];
       }
    }
