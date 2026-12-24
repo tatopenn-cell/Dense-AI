@@ -128,5 +128,26 @@ int main()
       const auto res = tr.train(st, 600, 0.05f, negatives(), 128, 0);
       check(!res.diverged, "HogwildTrainerT<M> on a model of another size, default rule sqrt(k), lr 0.05: no divergence");
    }
+   {
+      // SwiGLU::backward_sgd is the same as backward followed by the step W -= lr gW, in one pass
+      SwiGLU a(48, 96), b(48, 96);
+      for (size_t i = 0; i < a.W.size(); ++i) { a.W[i] = b.W[i] = float(0.2 * std::sin(0.01 * i + 1.0)); a.V[i] = b.V[i] = float(0.2 * std::cos(0.013 * i)); }
+      for (size_t i = 0; i < a.W2.size(); ++i) a.W2[i] = b.W2[i] = float(0.15 * std::sin(0.017 * i + 0.5));
+      std::vector<float> x(48), g(48), da(48), db(48), y(48);
+      for (int i = 0; i < 48; ++i) { x[i] = float(std::sin(0.3 * i)); g[i] = float(std::cos(0.7 * i)); }
+      a.forward(x.data(), y.data()); b.forward(x.data(), y.data());
+      a.backward(g.data(), da.data());
+      const float lr = 0.01f;
+      for (size_t i = 0; i < a.W.size(); ++i) { a.W[i] -= lr * a.gW[i]; a.V[i] -= lr * a.gV[i]; }
+      for (size_t i = 0; i < a.W2.size(); ++i) a.W2[i] -= lr * a.gW2[i];
+      b.backward_sgd(g.data(), db.data(), lr);
+      double w = 0.0;
+      for (int i = 0; i < 48; ++i) w = std::max(w, double(std::fabs(da[i] - db[i])));
+      for (size_t i = 0; i < a.W.size(); ++i) w = std::max({w, double(std::fabs(a.W[i] - b.W[i])), double(std::fabs(a.V[i] - b.V[i]))});
+      for (size_t i = 0; i < a.W2.size(); ++i) w = std::max(w, double(std::fabs(a.W2[i] - b.W2[i])));
+      char name[120];
+      std::snprintf(name, sizeof name, "SwiGLU backward_sgd equals backward plus the step: worst difference %.1e (limit 1e-6)", w);
+      check(w < 1e-6, name);
+   }
    return failures ? 1 : 0;
 }

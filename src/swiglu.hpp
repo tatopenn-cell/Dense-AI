@@ -70,6 +70,28 @@ struct SwiGLU {
       }
    }
 
+   // The same as backward() followed by the step W -= lr gW (and V, W2): the weights are updated in the same pass that computes the gradient, so the
+   // matrices are walked once and no gradient is stored. dx uses the weights as they were before the step.
+   void backward_sgd(const float* g, float* dx, float lr)
+   {
+      std::vector<float> d_a(d_ff), d_c(d_ff);
+      for (int j = 0; j < d_ff; ++j) {
+         float* w2 = &W2[size_t(j) * d_model];
+         const float dh = dot(w2, g, size_t(d_model));
+         d_c[j] = dh * act_[j];
+         d_a[j] = dh * c_[j] * silu_grad(a_[j]);
+         const float s = lr * h_[j];
+         for (int i = 0; i < d_model; ++i) w2[i] -= s * g[i];
+      }
+      for (int i = 0; i < d_model; ++i) {
+         float* w = &W[size_t(i) * d_ff];
+         float* v = &V[size_t(i) * d_ff];
+         dx[i] = dot(w, d_a.data(), size_t(d_ff)) + dot(v, d_c.data(), size_t(d_ff));
+         const float s = lr * x_[i];
+         for (int j = 0; j < d_ff; ++j) { w[j] -= s * d_a[j]; v[j] -= s * d_c[j]; }
+      }
+   }
+
 private:
    std::vector<float> x_, a_, c_, act_, h_;
 };

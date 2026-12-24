@@ -310,10 +310,7 @@ public:
             auto& b = layers_[l];
             if (use_swiglu) {
                 Vec dxn3;
-                b.ffn.backward(g.data(), dxn3.data());
-                const float slr = swiglu_lr_scale * lr;
-                for (size_t i = 0; i < b.ffn.W.size(); ++i) { b.ffn.W[i] -= slr * b.ffn.gW[i]; b.ffn.V[i] -= slr * b.ffn.gV[i]; b.ffn.gW[i] = 0.0f; b.ffn.gV[i] = 0.0f; }
-                for (size_t i = 0; i < b.ffn.W2.size(); ++i) { b.ffn.W2[i] -= slr * b.ffn.gW2[i]; b.ffn.gW2[i] = 0.0f; }
+                b.ffn.backward_sgd(g.data(), dxn3.data(), swiglu_lr_scale * lr);
                 for (int i = 0; i < D_MODEL; ++i) g[i] += dxn3[i];
             }
             int top[2] = {b.b0, b.b1};
