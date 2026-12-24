@@ -15,6 +15,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include "simd_dot.hpp"
 
 namespace dense_ai {
 namespace rotary {
@@ -78,9 +79,7 @@ inline bool step_static(float* q, float* k_new, const float* v_new, StaticKVCach
       float sc[L];
       float mx = -3.0e38f;
       for (int t = 0; t < valid; ++t) {
-         float d = 0.0f;
-         for (int i = 0; i < dk; ++i) d += q[h * dk + i] * cache.k[std::size_t(t)][std::size_t(h * dk + i)];
-         sc[t] = d * scale;
+         sc[t] = dot(q + h * dk, cache.k[std::size_t(t)].data() + h * dk, std::size_t(dk)) * scale;
          mx = std::max(mx, sc[t]);
       }
       float sum = 0.0f;

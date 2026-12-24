@@ -9,6 +9,7 @@
 #include "boost_lerch_spline.hpp"
 #include "rotary_decoder_primitives.hpp"
 #include "swiglu.hpp"
+#include "simd_dot.hpp"
 #include "dense_ai_portable.hpp"
 #include <algorithm>
 #include <array>
@@ -17,6 +18,7 @@
 #include <cstdint>
 #include <fstream>
 #include <random>
+#include <thread>
 #include <utility>
 #include <vector>
 #ifdef _OPENMP
@@ -108,11 +110,29 @@ public:
         return y;
     }
 
+    // y = M x with one dot product (eight independent accumulators, simd_dot.hpp) per row
     static Vec matvec(const std::array<Vec, D_MODEL>& M, const Vec& x) {
         Vec y{};
-        for (int i = 0; i < D_MODEL; ++i)
-            for (int j = 0; j < D_MODEL; ++j) y[i] += M[i][j] * x[j];
+        for (int i = 0; i < D_MODEL; ++i) y[i] = dot(M[i].data(), x.data(), D_MODEL);
         return y;
+    }
+
+    // the score of every token of the vocabulary against h, split over `threads` threads (0: all), and the best one
+    std::pair<uint32_t, float> best_token(const Vec& h, int threads = 0, float* scores = nullptr) const {
+        const std::size_t nth = threads > 0 ? std::size_t(threads) : std::size_t(std::max(1u, std::thread::hardware_concurrency()));
+        std::vector<std::pair<uint32_t, float>> part(nth, {0u, -3.0e38f});
+        parallel_for(std::size_t(VOCAB), int(nth), [&](std::size_t b, std::size_t e) {
+            std::pair<uint32_t, float> best{uint32_t(b), -3.0e38f};
+            for (std::size_t v = b; v < e; ++v) {
+                const float s = dot(W_head_[v].data(), h.data(), D_MODEL);
+                if (scores) scores[v] = s;
+                if (s > best.second) best = {uint32_t(v), s};
+            }
+            part[b / ((std::size_t(VOCAB) + nth - 1) / nth)] = best;
+        });
+        std::pair<uint32_t, float> best{0u, -3.0e38f};
+        for (const auto& p : part) if (p.second > best.second) best = p;
+        return best;
     }
 
     static cd eval_mb(const std::array<cd, K_MODES>& modes, double phi) {
@@ -231,8 +251,7 @@ public:
         for (int n = 1; n <= N_NEG; ++n) cand[n] = neg_table[rng_() % neg_table.size()];
         float max_l = -1e9f, sum_e = 0.0f;
         for (int n = 0; n <= N_NEG; ++n) {
-            float d = 0.0f; const auto& wh = W_head_[cand[n]];
-            for (int i = 0; i < D_MODEL; ++i) d += wh[i] * h[i];
+            const float d = dot(W_head_[cand[n]].data(), h.data(), D_MODEL);
             logits[n] = d; max_l = std::max(max_l, d);
         }
         for (int n = 0; n <= N_NEG; ++n) { probs[n] = std::exp(logits[n] - max_l); sum_e += probs[n]; }
@@ -246,8 +265,7 @@ public:
                 const int m = MRL_DIMS[mi];
                 float lm[N_NEG + 1], pm[N_NEG + 1], mx = -1e9f, sm = 0.0f;
                 for (int n = 0; n <= N_NEG; ++n) {
-                    float d = 0.0f; const auto& wh = W_head_[cand[n]];
-                    for (int i = 0; i < m; ++i) d += wh[i] * h[i];
+                    const float d = dot(W_head_[cand[n]].data(), h.data(), std::size_t(m));
                     lm[n] = d; mx = std::max(mx, d);
                 }
                 for (int n = 0; n <= N_NEG; ++n) { pm[n] = std::exp(lm[n] - mx); sm += pm[n]; }
