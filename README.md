@@ -55,6 +55,9 @@ $$
 - `src/lerch_phi_native.hpp` — Native C++17 Mellin–Barnes evaluator for $\Phi(z, s, a)$.
 - `src/lerch_table_fast.hpp` — Standard-library-only sampler of $\Phi$ on a whole circle $|z| = r$ with one FFT (`direct_circle`), and $\zeta(\tfrac{1}{2} + it)$ by Euler–Maclaurin (`zeta_half_line`).
 - `src/rotary_decoder_primitives.hpp` — Standard-library-only primitives of the rotary decoder of Dense-Armor: `rms_norm` (RMSNorm), `rotary_cs` / `apply_rotary_heads` (rotary angles) and `step_static` (causal step against a key/value cache of fixed shape `StaticKVCache`); checked against Dense-Armor in `tests/rotary_decoder_primitives_test.cpp`.
+- `src/swiglu.hpp` — The gated feed-forward with the SiLU (SwiGLU, Shazeer 2020) of Dense-Armor, forward and backward.
+- `src/matryoshka_loss.hpp` — The Matryoshka Representation Learning loss (Kusupati et al. 2022): one linear head per prefix size of the embedding, forward and backward.
+- `src/attention_bottleneck.hpp` — The attention bottleneck fusion layer (Nagrani et al. 2021) of Dense-Armor, forward only: two streams exchange information through a few shared tokens.
 - `src/dense_ai_portable.hpp` — Portability of the headers (`M_PI` is not standard C++).
 - `src/boost_lerch_spline.hpp` — $\mathcal{O}(1)$ `cardinal_cubic_b_spline` field and analytical $\partial_\tau \Phi$ jets over $s = \frac{1}{2} + i\tau$.
 - `src/dense_lerch_transformer.hpp` — 4-layer causal RoPE decoder with `TwoSum` compensated `LayerNorm` and Top-2 Lerch-MoE.
