@@ -1,0 +1,40 @@
+name: Build WASM
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths: [ 'src/**', 'wasm/**', 'tests/wasm_smoke_test.js', '.github/workflows/build_wasm.yml' ]
+
+permissions:
+  contents: write
+
+jobs:
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: latest
+      - name: Build the engine
+        run: |
+          mkdir -p build_wasm
+          em++ -O3 -std=c++17 wasm/dense_ai_wasm.cpp -I src -s WASM=1 -s ALLOW_MEMORY_GROWTH=1 \
+            -s EXPORTED_FUNCTIONS='["_malloc","_free","_get_state_bytes","_get_state_ptr","_reset_context","_train_chunk","_generate_text"]' \
+            -s EXPORTED_RUNTIME_METHODS='["lengthBytesUTF8","stringToUTF8","UTF8ToString","HEAPU8"]' -o build_wasm/dense_ai.js
+          cp docs/dense_ai_pretrained.bin build_wasm/
+          ls -l build_wasm
+      - name: Smoke test of the new build
+        run: node tests/wasm_smoke_test.js build_wasm
+      - name: Test the C++ primitives
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra tests/rotary_decoder_primitives_test.cpp -o t_rotary && ./t_rotary
+          g++ -std=c++17 -O2 -Wall -Wextra tests/dense_armor_layers_test.cpp -o t_layers && ./t_layers
+      - name: Publish the build in docs (only after the tests pass)
+        run: |
+          cp build_wasm/dense_ai.js build_wasm/dense_ai.wasm docs/
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/dense_ai.js docs/dense_ai.wasm
+          git diff --cached --quiet || git commit -m "Build the WebAssembly engine from src/"
+          git push

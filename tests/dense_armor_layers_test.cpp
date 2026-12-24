@@ -32,6 +32,13 @@ const float ml_g2_sum = -2.235174179e-08f, ml_g2_abs = 5.207245827e+00f;
 const float bn_a[24] = {1.369753361e+00f, 1.039124131e+00f, -2.393476106e-02f, 3.593401313e-01f, 6.856673360e-01f, -6.264002323e-01f, -1.164806485e+00f, -1.465652585e+00f, 1.705821037e+00f, 1.522638679e+00f, 3.228364140e-02f, -9.203475714e-01f, -3.402458876e-02f, -6.033532619e-01f, -1.197498202e+00f, -4.697444141e-01f, 1.001150846e+00f, 2.593044639e-01f, -7.323889136e-01f, -2.229690790e+00f, -7.145729065e-01f, 9.229047894e-01f, 3.940673470e-01f, 9.341603518e-01f};
 const float bn_b[32] = {-5.771965981e-01f, -2.006906033e+00f, -8.846611977e-01f, 6.913622618e-01f, 1.021078944e+00f, 1.150334120e+00f, 4.223844707e-01f, 8.311508596e-02f, -9.142757058e-01f, -1.725451946e+00f, -8.919271231e-01f, 9.984865189e-01f, 1.219082594e+00f, 8.161702752e-01f, 4.742514491e-01f, -4.993439466e-02f, -1.313303947e+00f, -8.893398643e-01f, -9.962998629e-01f, 1.097665191e+00f, 1.541967273e+00f, 3.572062850e-01f, 5.528351665e-01f, -3.893743455e-01f, 1.147901192e-01f, 1.879461527e+00f, 7.749118805e-01f, 1.307985783e-01f, 3.945438564e-01f, -9.272636175e-01f, -1.085417986e+00f, -1.054948092e+00f};
 const float bn_f[16] = {-9.036574364e-01f, 4.249164462e-01f, 9.973574877e-01f, 9.417238832e-01f, 6.740475297e-01f, 2.939503789e-01f, -4.484134912e-01f, -1.739224911e+00f, -1.998414099e-01f, -1.103598714e+00f, -1.275321841e+00f, -4.808881879e-01f, 5.627734661e-01f, 1.025092125e+00f, 8.063852191e-01f, 5.477811694e-01f};
+const float bnb_da[24] = {-8.453974724e-01f, 1.693178117e-01f, 1.193630576e+00f, 7.497260571e-01f, -2.514066100e-01f, -2.934465408e-01f, -4.483656585e-01f, -2.884167433e-01f, -7.402986884e-01f, 5.562381744e-01f, 1.955330372e+00f, 2.131041050e+00f, 4.966909289e-01f, -1.912862659e-01f, -2.391028404e-01f, -5.612747669e-01f, 1.542867661e+00f, 1.816122651e+00f, 1.256134868e+00f, -4.343028069e-01f, -9.983468652e-01f, -1.155181170e+00f, -1.883078575e+00f, -1.043539405e+00f};
+const float bnb_db[32] = {-1.826433390e-01f, -9.280588627e-01f, -3.065380752e-01f, 4.553692639e-01f, 4.000080526e-01f, 2.888420522e-01f, -3.049290776e-01f, -4.365741014e-01f, 1.157831252e-01f, -4.265077114e-01f, -3.118569553e-01f, 3.125479221e-01f, 6.708940864e-02f, -4.195052981e-01f, -6.612179279e-01f, -7.821955085e-01f, 4.549500942e-01f, 7.061538696e-01f, -1.553312838e-01f, 1.275112867e+00f, 1.098513365e+00f, -7.916752100e-01f, -5.416848063e-01f, -1.189547062e+00f, 2.311142683e+00f, 1.948254406e-01f, 4.838867486e-02f, -4.792017639e-01f, -1.418951988e+00f, -3.923183680e-01f, -1.306517273e-01f, 2.829077244e-01f};
+const float bnb_fsn_sum = 1.689157486e-01f, bnb_fsn_abs = 6.734200001e+00f;
+const float bnb_gs_a[12] = {-3.684347630e+00f, 1.433776855e+00f, -5.671123123e+01f, 2.384185791e-07f, -1.871435642e-01f, -1.424903870e+00f, 2.159347534e-01f, -1.945264816e+00f, -7.629394531e-06f, -4.768371582e-07f, 4.901658058e+00f, 1.190105915e+00f};
+const float bnb_ga_a[12] = {1.639409065e+01f, 1.745080185e+01f, 6.445847321e+01f, 1.163125076e+02f, 4.041600704e+00f, 1.055482864e+01f, 1.667367706e+02f, 2.658817291e+01f, 1.901108093e+02f, 1.041267014e+01f, 8.912665367e+00f, 1.550682068e+01f};
+const float bnb_gs_b[12] = {3.799548388e+00f, 1.126210690e+00f, -2.997805119e+00f, 9.536743164e-07f, -6.502184868e-01f, 3.076702833e+00f, 2.730298042e-01f, 2.243134499e+00f, 3.814697266e-06f, 4.768371582e-07f, -9.958681107e+00f, -6.505276680e+00f};
+const float bnb_ga_b[12] = {2.607429123e+01f, 2.571528625e+01f, 3.165991592e+01f, 6.519308472e+01f, 4.008569241e+00f, 5.779964447e+00f, 1.167366791e+02f, 1.722758293e+01f, 1.677064209e+02f, 7.776446819e+00f, 1.195924377e+01f, 2.184458542e+01f};
 
 
 int failures = 0;
@@ -104,6 +111,41 @@ int main()
       check(wa < 2e-5, "bottleneck fusion, stream a", wa, 2e-5);
       check(wb < 2e-5, "bottleneck fusion, stream b", wb, 2e-5);
       check(wf < 2e-5, "bottleneck fusion, new shared tokens", wf, 2e-5);
+   }
+   {
+      const int d = 8, h = 2, nb = 2, Ta = 3, Tb = 4;
+      BottleneckFusion bn(d, h, nb);
+      auto setb = [&](TransformerBlockF& b, int k0) {
+         fillW(b.Wq, k0, d, d); fillW(b.Wk, k0 + 1, d, d); fillW(b.Wv, k0 + 2, d, d); fillW(b.Wo, k0 + 3, d, d);
+         fillW(b.W1, k0 + 4, d, 4 * d); fillW(b.W2, k0 + 5, 4 * d, d);
+         for (int j = 0; j < 4 * d; ++j) b.b1[j] = float(bf(k0 + 6, j));
+         for (int j = 0; j < d; ++j) { b.b2[j] = float(bf(k0 + 7, j)); b.ln1_gain[j] = float(gf(k0 + 8, j)); b.ln1_bias[j] = float(bf(k0 + 9, j));
+                                       b.ln2_gain[j] = float(gf(k0 + 10, j)); b.ln2_bias[j] = float(bf(k0 + 11, j)); }
+      };
+      setb(bn.block_a, 20); setb(bn.block_b, 40);
+      for (int i = 0; i < nb; ++i) for (int j = 0; j < d; ++j) bn.fsn[size_t(i) * d + j] = float(0.3 * std::sin(0.5 * (i * d + j)));
+      float A[Ta * d], Bs[Tb * d], ao[Ta * d], bo[Tb * d], fo[nb * d];
+      for (int t = 0; t < Ta; ++t) for (int i = 0; i < d; ++i) A[t * d + i] = float(Xf(t, i));
+      for (int t = 0; t < Tb; ++t) for (int i = 0; i < d; ++i) Bs[t * d + i] = float(Xf(t + 10, i));
+      bn.forward(A, Ta, Bs, Tb, nullptr, ao, bo, fo);
+      float ga[Ta * d], gb[Tb * d], gf_[nb * d], da[Ta * d], db[Tb * d], df[nb * d];
+      for (int t = 0; t < Ta; ++t) for (int i = 0; i < d; ++i) ga[t * d + i] = float(std::sin(0.3 * t + 0.7 * i));
+      for (int t = 0; t < Tb; ++t) for (int i = 0; i < d; ++i) gb[t * d + i] = float(std::cos(0.2 * t + 0.5 * i));
+      for (int i = 0; i < nb; ++i) for (int j = 0; j < d; ++j) gf_[i * d + j] = float(0.1 * std::sin(i + j));
+      bn.backward(ga, gb, gf_, da, db, df);
+      const double wa = worst_of(da, bnb_da, Ta * d), wb = worst_of(db, bnb_db, Tb * d);
+      check(wa < 5e-5, "bottleneck fusion backward, gradient of stream a", wa, 5e-5);
+      check(wb < 5e-5, "bottleneck fusion backward, gradient of stream b", wb, 5e-5);
+      double sf = 0, af = 0; for (float v : bn.g_fsn) { sf += v; af += std::fabs(v); }
+      check(std::max(rel(sf, bnb_fsn_sum), rel(af, bnb_fsn_abs)) < 1e-4, "bottleneck fusion backward, gradient of the shared tokens", std::max(rel(sf, bnb_fsn_sum), rel(af, bnb_fsn_abs)), 1e-4);
+      auto chk = [&](const TransformerBlockF& b, const float* gs, const float* gabs, const char* name) {
+         const std::vector<float>* gv[12] = {&b.gWq, &b.gWk, &b.gWv, &b.gWo, &b.gln1_gain, &b.gln1_bias, &b.gW1, &b.gb1, &b.gW2, &b.gb2, &b.gln2_gain, &b.gln2_bias};
+         double w = 0.0;
+         for (int p = 0; p < 12; ++p) { double s = 0, a = 0; for (float v : *gv[p]) { s += v; a += std::fabs(v); } w = std::max({w, rel(s, gs[p]), rel(a, gabs[p])}); }
+         check(w < 2e-4, name, w, 2e-4);
+      };
+      chk(bn.block_a, bnb_gs_a, bnb_ga_a, "gradients of the 12 parameters of block a (sum and sum of moduli)");
+      chk(bn.block_b, bnb_gs_b, bnb_ga_b, "gradients of the 12 parameters of block b (sum and sum of moduli)");
    }
    return failures ? 1 : 0;
 }

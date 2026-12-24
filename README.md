@@ -57,12 +57,16 @@ $$
 - `src/rotary_decoder_primitives.hpp` — Standard-library-only primitives of the rotary decoder of Dense-Armor: `rms_norm` (RMSNorm), `rotary_cs` / `apply_rotary_heads` (rotary angles) and `step_static` (causal step against a key/value cache of fixed shape `StaticKVCache`); checked against Dense-Armor in `tests/rotary_decoder_primitives_test.cpp`.
 - `src/swiglu.hpp` — The gated feed-forward with the SiLU (SwiGLU, Shazeer 2020) of Dense-Armor, forward and backward.
 - `src/matryoshka_loss.hpp` — The Matryoshka Representation Learning loss (Kusupati et al. 2022): one linear head per prefix size of the embedding, forward and backward.
-- `src/attention_bottleneck.hpp` — The attention bottleneck fusion layer (Nagrani et al. 2021) of Dense-Armor, forward only: two streams exchange information through a few shared tokens.
+- `src/attention_bottleneck.hpp` — The attention bottleneck fusion layer (Nagrani et al. 2021) of Dense-Armor, forward and backward: two streams exchange information through a few shared tokens.
 - `src/dense_ai_portable.hpp` — Portability of the headers (`M_PI` is not standard C++).
 - `src/boost_lerch_spline.hpp` — $\mathcal{O}(1)$ `cardinal_cubic_b_spline` field and analytical $\partial_\tau \Phi$ jets over $s = \frac{1}{2} + i\tau$.
-- `src/dense_lerch_transformer.hpp` — 4-layer causal RoPE decoder with `TwoSum` compensated `LayerNorm` and Top-2 Lerch-MoE.
+- `src/dense_lerch_transformer.hpp` — 4-layer causal RoPE decoder with `TwoSum` compensated `LayerNorm` and Top-2 Lerch-MoE. Three options, off by default (the stored weights are trained without them): `use_rms_norm`, `use_swiglu` (a SwiGLU feed-forward after the MoE of every layer, learning rate `swiglu_lr_scale` times the one of `train_step`) and `matryoshka` (the nested loss on the head: the first 16 and 32 coordinates of the 64 are a usable code too).
 - `src/dense_sentence_qa.hpp` — Sentence-boundary segmentation, Padua–Leja thinking scorer, and grounded PDF/book Q&A engine.
 - `src/dense_daemon.cpp` — Persistent C++17 streaming daemon with `.bin` checkpoint serialization.
 - `wasm/` — Browser WebAssembly runtime with WebAudio synthesis and interactive chat UI.
 
+## Tests and build
 
+- `tests/rotary_decoder_primitives_test.cpp` and `tests/dense_armor_layers_test.cpp` compare the primitives with the values of Dense-Armor (`g++ -std=c++17 -O2 tests/<file>.cpp && ./a.out`).
+- `tests/wasm_smoke_test.js <folder>` loads a WebAssembly build (`dense_ai.js`, `dense_ai.wasm`, `dense_ai_pretrained.bin`), trains one chunk and generates text.
+- `.github/workflows/build_wasm.yml` builds `wasm/dense_ai_wasm.cpp` with Emscripten, runs the tests above and only then replaces `docs/dense_ai.js` and `docs/dense_ai.wasm`.

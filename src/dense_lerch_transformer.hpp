@@ -1,11 +1,14 @@
 // Copyright Salvatore Pennacchio 2026.
 // Deep 4-Layer RoPE + Causal KV-Cache + Sparse Lerch-MoE + TwoSum Stable LayerNorm (float32); RMSNorm, the rotary angles and the fixed-shape cache are the
-// primitives of rotary_decoder_primitives.hpp (the rotary decoder of Dense-Armor)
+// primitives of rotary_decoder_primitives.hpp (the rotary decoder of Dense-Armor). Three options, off by default (the stored weights are trained without them):
+// use_rms_norm (RMSNorm instead of the stable LayerNorm), use_swiglu (a SwiGLU feed-forward after the MoE of every layer, swiglu.hpp) and matryoshka
+// (the nested loss of Kusupati et al. 2022 on the head, with the prefix sizes MRL_DIMS of the shared head rows: the first 16 and 32 coordinates are a code too)
 #ifndef DENSE_AI_LERCH_TRANSFORMER_HPP
 #define DENSE_AI_LERCH_TRANSFORMER_HPP
 
 #include "boost_lerch_spline.hpp"
 #include "rotary_decoder_primitives.hpp"
+#include "swiglu.hpp"
 #include "dense_ai_portable.hpp"
 #include <algorithm>
 #include <array>
@@ -40,6 +43,8 @@ public:
     static constexpr int N_EXPERTS = 8;
     static constexpr int K_MODES   = 12;
     static constexpr int N_GRID    = 64;
+    static constexpr int SWIGLU_FF = 128;
+    static constexpr int MRL_DIMS[3] = {16, 32, 64};
 
     struct alignas(32) Vec : std::array<float, D_MODEL> {};
 
@@ -54,6 +59,7 @@ public:
         std::array<Vec, D_MODEL> Wq{}, Wk{}, Wv{}, Wo{};
         std::array<Expert, N_EXPERTS> experts{};
         rotary::StaticKVCache<CTX_LEN, D_MODEL> cache{};
+        SwiGLU ffn{D_MODEL, SWIGLU_FF};
         // Saved forward activations for exact backprop through all 4 layers
         Vec last_x{}, last_xn1{}, last_ctx{}, last_x_mid{}, last_xn2{};
         int b0 = 0, b1 = 1;
@@ -147,6 +153,9 @@ public:
                 for (int j = 0; j < D_MODEL; ++j) {
                     b.Wq[i][j] = nd(rng_); b.Wk[i][j] = nd(rng_); b.Wv[i][j] = nd(rng_); b.Wo[i][j] = nd(rng_);
                 }
+            { std::mt19937 rs(7001u + unsigned(l));   // its own generator: the draws of rng_ (and so the other weights) do not depend on the option
+              std::normal_distribution<float> nf(0.0f, 0.1f), no(0.0f, 0.02f);
+              for (auto& w : b.ffn.W) w = nf(rs); for (auto& w : b.ffn.V) w = nf(rs); for (auto& w : b.ffn.W2) w = no(rs); }
             for (int e = 0; e < N_EXPERTS; ++e) {
                 b.experts[e].tau = 12.0 + e * 3.1 + l * 0.7;
                 b.experts[e].cached_jet = field_.sample_jet_f(b.experts[e].tau);
@@ -200,6 +209,11 @@ public:
                     x[2*q] += wg[idx] * er; x[2*q+1] += wg[idx] * ei;
                 }
             }
+            if (use_swiglu) {
+                Vec xn3 = norm(x), f;
+                b.ffn.forward(xn3.data(), f.data());
+                for (int i = 0; i < D_MODEL; ++i) x[i] += f[i];
+            }
         }
         ++pos_;
         if ((pos_ & 127) == 0) for (auto& b : layers_) for (auto& ex : b.experts) ex.cached_jet = field_.sample_jet_f(ex.tau);
@@ -225,6 +239,28 @@ public:
         for (int n = 0; n <= N_NEG; ++n) probs[n] /= sum_e;
 
         Vec g{};
+        if (matryoshka) {
+            // nested loss: the softmax over the candidates is repeated on the first m coordinates of h and of the head rows, weight mrl_weight each
+            float prob0_full = 0.0f;
+            for (int mi = 0; mi < 3; ++mi) {
+                const int m = MRL_DIMS[mi];
+                float lm[N_NEG + 1], pm[N_NEG + 1], mx = -1e9f, sm = 0.0f;
+                for (int n = 0; n <= N_NEG; ++n) {
+                    float d = 0.0f; const auto& wh = W_head_[cand[n]];
+                    for (int i = 0; i < m; ++i) d += wh[i] * h[i];
+                    lm[n] = d; mx = std::max(mx, d);
+                }
+                for (int n = 0; n <= N_NEG; ++n) { pm[n] = std::exp(lm[n] - mx); sm += pm[n]; }
+                for (int n = 0; n <= N_NEG; ++n) pm[n] /= sm;
+                if (m == D_MODEL) prob0_full = pm[0];
+                for (int n = 0; n <= N_NEG; ++n) {
+                    const float gr = (pm[n] - (n == 0 ? 1.0f : 0.0f)) * mrl_weight;
+                    auto& wh = W_head_[cand[n]];
+                    for (int i = 0; i < m; ++i) { g[i] += gr * wh[i]; wh[i] -= lr * gr * h[i]; }
+                }
+            }
+            probs[0] = prob0_full;
+        } else
         for (int n = 0; n <= N_NEG; ++n) {
             uint32_t v = cand[n];
             float gr = probs[n] - (n == 0 ? 1.0f : 0.0f);
@@ -236,6 +272,14 @@ public:
         float wg[2] = {0.65f, 0.35f};
         for (int l = N_LAYERS - 1; l >= 0; --l) {
             auto& b = layers_[l];
+            if (use_swiglu) {
+                Vec dxn3;
+                b.ffn.backward(g.data(), dxn3.data());
+                const float slr = swiglu_lr_scale * lr;
+                for (size_t i = 0; i < b.ffn.W.size(); ++i) { b.ffn.W[i] -= slr * b.ffn.gW[i]; b.ffn.V[i] -= slr * b.ffn.gV[i]; b.ffn.gW[i] = 0.0f; b.ffn.gV[i] = 0.0f; }
+                for (size_t i = 0; i < b.ffn.W2.size(); ++i) { b.ffn.W2[i] -= slr * b.ffn.gW2[i]; b.ffn.gW2[i] = 0.0f; }
+                for (int i = 0; i < D_MODEL; ++i) g[i] += dxn3[i];
+            }
             int top[2] = {b.b0, b.b1};
             for (int idx = 0; idx < 2; ++idx) {
                 auto& ex = b.experts[top[idx]];
@@ -288,7 +332,16 @@ public:
                 f.read(reinterpret_cast<char*>(&b.experts[e].w_re), sizeof(b.experts[e].w_re));
             }
         }
-        return bool(f);
+        const bool legacy_ok = bool(f);
+        if (legacy_ok && use_swiglu) {
+            for (int l = 0; l < N_LAYERS; ++l) {
+                auto& ff = layers_[l].ffn;
+                f.read(reinterpret_cast<char*>(ff.W.data()), ff.W.size() * sizeof(float));
+                f.read(reinterpret_cast<char*>(ff.V.data()), ff.V.size() * sizeof(float));
+                f.read(reinterpret_cast<char*>(ff.W2.data()), ff.W2.size() * sizeof(float));
+            }
+        }
+        return legacy_ok;
     }
 
     void save_weights(const std::string& path) const {
@@ -306,13 +359,22 @@ public:
                 f.write(reinterpret_cast<const char*>(&b.experts[e].w_re), sizeof(b.experts[e].w_re));
             }
         }
+        if (use_swiglu)
+            for (int l = 0; l < N_LAYERS; ++l) {
+                const auto& ff = layers_[l].ffn;
+                f.write(reinterpret_cast<const char*>(ff.W.data()), ff.W.size() * sizeof(float));
+                f.write(reinterpret_cast<const char*>(ff.V.data()), ff.V.size() * sizeof(float));
+                f.write(reinterpret_cast<const char*>(ff.W2.data()), ff.W2.size() * sizeof(float));
+            }
     }
 
     std::vector<Vec> E_, W_head_;
     CriticalLerchField field_{};
     std::array<Block, N_LAYERS> layers_{};
     int pos_ = 0;
-    bool use_rms_norm = false;
+    bool use_rms_norm = false, use_swiglu = false, matryoshka = false;
+    float swiglu_lr_scale = 0.01f;   // the learning rate of the SwiGLU weights is this times the one of train_step (0.05 diverged with all three options on)
+    float mrl_weight = 1.0f;         // c_m of Eq.(1) of Kusupati et al. 2022, the same for every prefix size
     std::mt19937 rng_;
 };
 }
