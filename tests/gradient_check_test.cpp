@@ -19,9 +19,27 @@ struct Case {
    std::vector<uint32_t> neg;
    static constexpr int N_NEG = 48;
 
+   // the weights of the model: the draws of std::normal_distribution are not the same in every standard library, so the starting point of the check (and the curvature
+   // of the loss, which the norms amplify) would depend on the compiler: the weights are set by a formula instead
+   static float wf(int k, std::size_t i) { return float(0.06 * std::sin(0.37 * double(i % 4093) + 1.13 * double(i / 64) + 0.7 * k)); }
+   static void fill(float* p, std::size_t n, int k) { for (std::size_t i = 0; i < n; ++i) p[i] = wf(k, i); }
+
    Case(bool rms, bool swi) : m(std::make_unique<M>(false))
    {
       m->use_rms_norm = rms; m->use_swiglu = swi;
+      fill(reinterpret_cast<float*>(m->E_), std::size_t(M::VOCAB) * M::D_MODEL, 1);
+      fill(reinterpret_cast<float*>(m->W_head_), std::size_t(M::VOCAB) * M::D_MODEL, 2);
+      for (int l = 0; l < M::N_LAYERS; ++l) {
+         auto& b = m->layers_[std::size_t(l)];
+         const int k0 = 10 * (l + 1);
+         fill(b.Wq[0].data(), std::size_t(M::D_MODEL) * M::D_MODEL, k0 + 1); fill(b.Wk[0].data(), std::size_t(M::D_MODEL) * M::D_MODEL, k0 + 2);
+         fill(b.Wv[0].data(), std::size_t(M::D_MODEL) * M::D_MODEL, k0 + 3); fill(b.Wo[0].data(), std::size_t(M::D_MODEL) * M::D_MODEL, k0 + 4);
+         for (int e = 0; e < M::N_EXPERTS; ++e) {
+            fill(b.experts[std::size_t(e)].gate.data(), std::size_t(M::D_MODEL), k0 + 5 + e); fill(b.experts[std::size_t(e)].w_re.data(), std::size_t(M::D_MODEL), k0 + 6 + e);
+            fill(b.experts[std::size_t(e)].w_im.data(), std::size_t(M::D_MODEL), k0 + 7 + e);
+         }
+         fill(b.ffn.W.data(), b.ffn.W.size(), k0 + 8); fill(b.ffn.V.data(), b.ffn.V.size(), k0 + 9); fill(b.ffn.W2.data(), b.ffn.W2.size(), k0 + 10);
+      }
       for (uint32_t i = 0; i < 300; ++i) neg.push_back(i);
       const uint32_t ctx[6] = {5, 17, 23, 42, 8, 91};
       for (uint32_t t : ctx) m->forward_step(t);
@@ -91,7 +109,7 @@ void run(const char* title, bool rms, bool swi)
       for (int r = 0; r < 3; ++r) {
          const std::size_t i = idx[std::size_t(r)];
          const float w0 = groups[k].p[i];
-         const float eps = 5e-4f;
+         const float eps = float(std::min(5e-4, 4e-3 / std::max(1.0, std::fabs(an[k][i]))));   // the loss changes by about 4e-3 over the step at most, whatever the gradient
          groups[k].p[i] = w0 + eps; const double lp = c.loss(rng0);
          groups[k].p[i] = w0 - eps; const double lm = c.loss(rng0);
          groups[k].p[i] = w0 + eps / 2; const double lp2 = c.loss(rng0);
@@ -102,7 +120,10 @@ void run(const char* title, bool rms, bool swi)
          double fd = (4.0 * d2 - d1) / 3.0;
          // the experts' w_re and w_im: the update has the weight wg of the expert (0.65 or 0.35) in it, the gradient of the loss has it too: compare with the same factor
          if (std::strstr(groups[k].name, "expert") != nullptr) fd *= (0.35 / 0.35);
-         const double err = std::fabs(an[k][i] - fd), tol = 0.03 * std::fabs(fd) + 1e-3;
+         // the change of a weight in one step is a few float units of its last digit when the gradient is small (the SwiGLU matrices at this start): the analytic
+         // value is a multiple of that unit divided by lr times the factor, which is the resolution of the comparison
+         const double ulp = double(std::nextafter(std::fabs(w0), 1.0f) - std::fabs(w0)), res = 1.5 * ulp / (double(lr) * groups[k].factor);
+         const double err = std::fabs(an[k][i] - fd), tol = 0.03 * std::fabs(fd) + 1e-3 + res;
          worst = std::max(worst, err / (std::fabs(fd) + 1e-3));
          ++total; if (err > tol) { ++bad; std::printf("      %s[%zu]: analytic %.5f, finite differences %.5f\n", groups[k].name, i, an[k][i], fd); }
       }

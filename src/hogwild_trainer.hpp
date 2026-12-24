@@ -62,13 +62,13 @@ public:
    // streams[r] is the stream of replica r (each of at least two tokens); every replica makes `steps` steps (one token each), in phases of sync_every steps,
    // after which the private weights are averaged. warmup_steps: the steps over which the rate grows from lr to k lr (0: no warmup).
    Result train(const std::vector<std::vector<uint32_t>>& streams, int steps, float lr, const std::vector<uint32_t>& neg_table, int sync_every = 256,
-                int warmup_steps = 0, LrRule rule = LrRule::sqrt_k, bool cosine = false, float clip_norm = 0.0f, float contraction = 0.0f)
+                int warmup_steps = 0, LrRule rule = LrRule::sqrt_k, bool cosine = false, float clip_norm = 0.0f, float contraction = 0.0f, float weight_decay = 0.0f)
    {
       const int k = replicas();
       if (int(streams.size()) != k) throw std::invalid_argument("one stream per replica");
       for (const auto& s : streams) if (s.size() < 2) throw std::invalid_argument("a stream needs two tokens");
       Result res;
-      for (auto* m : replicas_) { m->clip_norm = clip_norm; m->contraction = contraction; m->clipped = 0; }
+      for (auto* m : replicas_) { m->clip_norm = clip_norm; m->contraction = contraction; m->weight_decay = weight_decay; m->clipped = 0; }
       std::vector<double> loss(std::size_t(k), 0.0);
       const auto t0 = std::chrono::steady_clock::now();
       int done = 0;

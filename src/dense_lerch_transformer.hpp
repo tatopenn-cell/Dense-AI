@@ -158,7 +158,7 @@ public:
     DenseLerchTransformerT(DenseLerchTransformerT& primary, unsigned seed) : E_(primary.E_), W_head_(primary.W_head_), field_(primary.field_), rng_(seed), tied_(primary.tied_) {
         layers_ = primary.layers_;
         use_rms_norm = primary.use_rms_norm; use_swiglu = primary.use_swiglu; matryoshka = primary.matryoshka;
-        swiglu_lr_scale = primary.swiglu_lr_scale; mrl_weight = primary.mrl_weight; clip_norm = primary.clip_norm; contraction = primary.contraction; exact_backward = primary.exact_backward; attn_lr_scale = primary.attn_lr_scale;
+        swiglu_lr_scale = primary.swiglu_lr_scale; mrl_weight = primary.mrl_weight; clip_norm = primary.clip_norm; contraction = primary.contraction; weight_decay = primary.weight_decay; exact_backward = primary.exact_backward; attn_lr_scale = primary.attn_lr_scale;
     }
 
     // tie_weights: the head is the embedding (one table of VOCAB rows instead of two, the weight tying of Press and Wolf 2017); the stored files then hold one table
@@ -301,6 +301,7 @@ public:
                     const float gr = (pm[n] - (n == 0 ? 1.0f : 0.0f)) * mrl_weight;
                     auto& wh = W_head_[cand[n]];
                     for (int i = 0; i < m; ++i) { g[i] += gr * wh[i]; wh[i] -= lr_sh * gr * h[i]; }
+                    if (weight_decay > 0.0f && mi == 2) { const float f = 1.0f - weight_decay * lr_sh; for (int i = 0; i < D_MODEL; ++i) wh[i] *= f; }
                 }
             }
             probs[0] = prob0_full;
@@ -310,6 +311,7 @@ public:
             float gr = probs[n] - (n == 0 ? 1.0f : 0.0f);
             auto& wh = W_head_[v];
             for (int i = 0; i < D_MODEL; ++i) { g[i] += gr * wh[i]; wh[i] -= lr_sh * gr * h[i]; }
+            if (weight_decay > 0.0f) { const float f = 1.0f - weight_decay * lr_sh; for (int i = 0; i < D_MODEL; ++i) wh[i] *= f; }
         }
 
         clip_signal(g);
@@ -471,6 +473,7 @@ public:
             if (contraction > 0.0f) { limit_spectral(b.Wo, b.pw_o, contraction); limit_spectral(b.Wv, b.pw_v, contraction); }
         }
         for (int i = 0; i < D_MODEL; ++i) E_[tok][i] -= (0.5f * lr_sh) * g[i];
+        if (weight_decay > 0.0f) { const float f = 1.0f - weight_decay * lr_sh; for (int i = 0; i < D_MODEL; ++i) E_[tok][i] *= f; }
     }
 
     // One step of the power iteration on W (warm started from the vector u, that is kept), an estimate of the largest singular value s; if it is above
@@ -616,6 +619,7 @@ public:
     bool use_rms_norm = false, use_swiglu = false, matryoshka = false;
     bool exact_backward = true;      // the gradient of the step through the norms, the attention (Wq, Wk, Wv, Wo) and the Lerch experts; false: the old truncated one (Wo, Wv only)
     float attn_lr_scale = 0.3f;      // the rate of the four attention matrices is this times the one of train_step
+    float weight_decay = 0.0f;       // > 0: a row of the embedding or of the head that a step touches is scaled by (1 - weight_decay * rate) after its update (the rows that are not touched are not)
     float contraction = 0.0f;        // > 0: after every step the largest singular value of Wo and Wv is brought back to this radius if it exceeds it (0.96 is the radius of the orbit of the experts)
     float clip_norm = 0.0f;          // > 0: the signal that goes back (the gradient on the activations) is scaled down when its norm exceeds this, at the head and at every layer
     long long clipped = 0;           // how many times it was
